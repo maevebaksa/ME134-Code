@@ -82,3 +82,16 @@ One stroke is IN1 ("left" stroke), the other IN2 ("right" stroke). In `time` mod
 - H-bridge held asleep (EEP low) except while flapping; pins latched through deep sleep
 - Deep-sleep polling with cached BSSID/channel and static IP for ~sub-second reconnects
 - Web server and AP exist only while the portal is open
+
+## Android app
+
+`android/` is a native Kotlin / Jetpack Compose app (Material 3, dynamic colour, dark mode): mode tiles (Flap / Standby / Sleep / Wake), steering slider with Left / Center / Right, strength and frequency sliders, a **Find** button that discovers the robot by UDP broadcast (handy because hotspot IPs change), poll interval, Save tuning, Wi-Fi portal, flip-left/right, and a log.
+
+Build (needs JDK 17+ and the Android SDK; set `sdk.dir` in `android/local.properties`):
+
+```
+cd android
+gradlew.bat assembleDebug
+```
+
+The APK lands in `android/app/build/outputs/apk/debug/app-debug.apk`. Sideload it: copy to the phone and open it (allow "install unknown apps"), or `adb install -r app-debug.apk`.

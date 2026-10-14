@@ -1,0 +1,204 @@
+package com.maevebaksa.flapper
+
+import android.app.Application
+import android.content.Context
+import android.os.SystemClock
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.roundToInt
+
+class RobotViewModel(app: Application) : AndroidViewModel(app) {
+    private val prefs = app.getSharedPreferences("flapper", Context.MODE_PRIVATE)
+    private val client = RobotClient()
+
+    var ip by mutableStateOf(prefs.getString("ip", "") ?: "")
+        private set
+    var port by mutableStateOf(prefs.getInt("port", 4210).toString())
+        private set
+    var flipBias by mutableStateOf(prefs.getBoolean("flip", false))
+        private set
+    var autoRefresh by mutableStateOf(prefs.getBoolean("auto", true))
+        private set
+
+    var status by mutableStateOf<Map<String, String>>(emptyMap())
+        private set
+    var online by mutableStateOf(false)
+        private set
+    var busy by mutableStateOf(false)          // a state command is being retried
+        private set
+    var finding by mutableStateOf(false)
+        private set
+    var pollInput by mutableStateOf("10")
+
+    // Tuning, shown on sliders. Synced from the robot unless the user just touched them.
+    var strength by mutableFloatStateOf(45f)
+    var frequency by mutableFloatStateOf(2.5f)
+    var bias by mutableFloatStateOf(0f)        // -100 left .. +100 right, as displayed
+    var ampMode by mutableStateOf(false)
+    private var holdSyncUntil = 0L
+
+    val log = mutableStateListOf<String>()
+
+    private val portNum get() = port.toIntOrNull()?.takeIf { it in 1..65535 } ?: 4210
+    private var stateJob: Job? = null
+    private var pollJob: Job? = null
+    private var misses = 0
+
+    val robotState: String get() = status["state"] ?: "unknown"
+
+    // ---------------------------------------------------------------- settings
+
+    fun updateIp(v: String) { ip = v.trim(); prefs.edit().putString("ip", ip).apply() }
+    fun updatePort(v: String) {
+        port = v.filter { it.isDigit() }.take(5)
+        port.toIntOrNull()?.let { prefs.edit().putInt("port", it).apply() }
+    }
+    fun updateFlip(v: Boolean) { flipBias = v; prefs.edit().putBoolean("flip", v).apply() }
+    fun updateAuto(v: Boolean) { autoRefresh = v; prefs.edit().putBoolean("auto", v).apply() }
+
+    // ---------------------------------------------------------------- commands
+
+    /** Flap / Standby / Sleep / Wake. Retries for a while so a deep-sleeping robot can be caught. */
+    fun sendState(cmd: String) {
+        if (ip.isBlank()) { addLog("Enter the robot's IP or tap Find robot"); return }
+        stateJob?.cancel()
+        stateJob = viewModelScope.launch {
+            busy = true
+            addLog("> $cmd")
+            val timeout = if (cmd == "sleep") 5_000L else 30_000L
+            val r = client.send(ip, portNum, cmd, timeout)
+            busy = false
+            handleReply(r)
+            when {
+                r?.startsWith("ok flap") == true -> setState("flap")
+                r?.startsWith("ok standby") == true || r?.startsWith("ok awake") == true -> setState("standby")
+                r?.startsWith("ok sleep") == true -> setState("sleep")
+            }
+            if (r != null && robotState != "sleep") refresh(silent = true)
+        }
+    }
+
+    fun cancelPending() { stateJob?.cancel(); busy = false; addLog("cancelled") }
+
+    /** Tuning and setup commands: short timeout, no retries beyond a couple of seconds. */
+    fun sendQuick(cmd: String, refreshAfter: Boolean = false) {
+        if (ip.isBlank()) return
+        viewModelScope.launch {
+            addLog("> $cmd")
+            val r = client.send(ip, portNum, cmd, 2_500)
+            handleReply(r)
+            if (r != null && refreshAfter) refresh(silent = true)
+        }
+    }
+
+    fun commitBias() {
+        holdSync()
+        val v = bias.roundToInt().let { if (flipBias) -it else it }
+        sendQuick("bias $v")
+    }
+    fun setBiasPreset(v: Int) { bias = v.toFloat(); commitBias() }
+    fun commitStrength() { holdSync(); sendQuick("strength ${strength.roundToInt()}") }
+    fun commitFreq() { holdSync(); sendQuick("freq ${"%.1f".format(Locale.US, frequency)}") }
+    fun setMode(amp: Boolean) { ampMode = amp; holdSync(); sendQuick(if (amp) "mode amp" else "mode time") }
+    fun savePoll() { pollInput.toIntOrNull()?.let { sendQuick("poll ${it.coerceIn(1, 3600)}", true) } }
+    fun saveToRobot() = sendQuick("save")
+    fun openPortal() = sendQuick("portal")
+
+    private fun holdSync() { holdSyncUntil = SystemClock.elapsedRealtime() + 4_000 }
+
+    // ---------------------------------------------------------------- status
+
+    fun refresh(silent: Boolean = false) {
+        if (ip.isBlank()) return
+        viewModelScope.launch {
+            if (!silent) addLog("> status")
+            val r = client.send(ip, portNum, "status", if (silent) 1_000 else 2_500)
+            if (r == null) {
+                misses++
+                if (!silent) addLog("  no reply")
+                if (misses >= 2 || !silent) online = false
+            } else {
+                misses = 0
+                online = true
+                if (!silent) addLog("< $r")
+                applyStatus(r)
+            }
+        }
+    }
+
+    private fun applyStatus(text: String) {
+        if (!text.startsWith("state=")) return
+        val m = RobotClient.parseStatus(text)
+        status = m
+        if (SystemClock.elapsedRealtime() > holdSyncUntil) {
+            m["strength"]?.toFloatOrNull()?.let { strength = it }
+            m["freq"]?.toFloatOrNull()?.let { frequency = it }
+            m["bias"]?.toFloatOrNull()?.let { bias = if (flipBias) -it else it }
+            m["mode"]?.let { ampMode = it == "amp" }
+        }
+        m["poll"]?.let { pollInput = it }
+    }
+
+    private fun setState(s: String) { status = status + ("state" to s) }
+
+    private fun handleReply(r: String?) {
+        if (r == null) {
+            online = false
+            addLog("  no reply (asleep until its next poll, wrong IP, or different Wi-Fi)")
+        } else {
+            online = true
+            misses = 0
+            addLog("< $r")
+            applyStatus(r)
+        }
+    }
+
+    fun findRobot() {
+        if (finding) return
+        viewModelScope.launch {
+            finding = true
+            addLog("Searching the network...")
+            val found = client.discover(portNum)
+            finding = false
+            if (found.isEmpty()) {
+                addLog("  no robot found. Join the same Wi-Fi/hotspot; a sleeping robot answers only at its next poll")
+            } else {
+                val (addr, reply) = found.first()
+                updateIp(addr)
+                online = true
+                applyStatus(reply)
+                addLog("Found robot at $addr" + if (found.size > 1) " (+${found.size - 1} more)" else "")
+            }
+        }
+    }
+
+    /** Called from the activity's start/stop: poll the robot only while the app is visible. */
+    fun onForeground(fg: Boolean) {
+        pollJob?.cancel()
+        if (!fg) return
+        pollJob = viewModelScope.launch {
+            while (isActive) {
+                if (autoRefresh && ip.isNotBlank() && !busy && robotState != "sleep") refresh(silent = true)
+                delay(4_000)
+            }
+        }
+    }
+
+    private fun addLog(line: String) {
+        val t = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+        log.add("$t  $line")
+        while (log.size > 80) log.removeAt(0)
+    }
+}
