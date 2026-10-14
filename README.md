@@ -68,8 +68,7 @@ python tools/send.py 192.168.0.50 flap
 python tools/send.py 192.168.0.50 "bias -30"
 ```
 
-From MATLAB: `u = udpport("datagram"); write(u, "flap", "uint8", "192.168.0.50", 4210);`
-(for a sleeping robot, call `write` in a loop until you see a reply).
+From MATLAB, run `matlab/robot_gui.m` (`robot_gui("192.168.0.50")`): buttons for Flap / Standby / Sleep / Wake, sliders for strength, frequency and bias, and a log. Commands to a sleeping robot are retried automatically until it answers.
 
 ## How bias works
 
