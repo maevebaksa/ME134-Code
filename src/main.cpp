@@ -110,8 +110,13 @@ static void startUdp() {
   udpUp = true;
 }
 
+static uint8_t psLevel = 1;                         // 0 = radio always on, 1 = wake each DTIM, 2 = max sleep
+static void applyWifiPs() {
+  WiFi.setSleep(psLevel == 0 ? WIFI_PS_NONE : psLevel == 1 ? WIFI_PS_MIN_MODEM : WIFI_PS_MAX_MODEM);
+}
+
 static void enablePowerSave() {
-  WiFi.setSleep(WIFI_PS_MAX_MODEM);                 // radio sleeps between beacons
+  applyWifiPs();                                    // radio sleeps between beacons
   esp_pm_config_t pm = {};
   pm.max_freq_mhz = 80;
   pm.min_freq_mhz = 40;
@@ -150,10 +155,10 @@ static void setState(State s) {
 }
 
 static String statusLine() {
-  char b[192];
-  snprintf(b, sizeof b, "state=%s strength=%u freq=%.1f bias=%d mode=%s poll=%u rssi=%d ip=%s",
+  char b[224];
+  snprintf(b, sizeof b, "state=%s strength=%u freq=%.1f bias=%d mode=%s poll=%u port=%u ps=%u up=%lu rssi=%d ip=%s",
            STATE_NAME[state], cfg.tune.strength, cfg.tune.freq, cfg.tune.bias,
-           cfg.tune.biasMode ? "amp" : "time", cfg.pollSec,
+           cfg.tune.biasMode ? "amp" : "time", cfg.pollSec, cfg.port, psLevel, (unsigned long)millis(),
            WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0,
            WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "-");
   return String(b);
@@ -189,6 +194,7 @@ static String handle(String s) {
   if (cmd == "freq")     { cfg.tune.freq = v;           tuneChanged(); return "ok freq " + String(cfg.tune.freq, 1); }
   if (cmd == "mode")     { cfg.tune.biasMode = arg.startsWith("amp") ? 1 : 0; tuneChanged(); return "ok mode " + arg; }
   if (cmd == "poll")     { cfg.pollSec = constrain((int)v, 1, 3600); return "ok poll " + String(cfg.pollSec); }
+  if (cmd == "ps")       { psLevel = constrain((int)v, 0, 2); applyWifiPs(); return "ok ps " + String(psLevel); }
   if (cmd == "status")   return statusLine();
   if (cmd == "save")     { settingsSave(cfg); return "ok saved"; }
   if (cmd == "portal")   { wantPortal = true; return "ok opening portal: join Wi-Fi Flapper-Setup"; }
@@ -205,7 +211,8 @@ static String portalHook(const String &c) {
 }
 
 static void reply(const Cmd &c, const String &r) {
-  udp.writeTo((const uint8_t *)r.c_str(), r.length(), c.ip, c.port);
+  size_t n = udp.writeTo((const uint8_t *)r.c_str(), r.length(), c.ip, c.port);
+  LOG("tx %u/%u to %s:%u\n", (unsigned)n, (unsigned)r.length(), c.ip.toString().c_str(), c.port);
 }
 
 // Handle one received command and any follow-up actions (sleep/reboot/portal).
@@ -273,6 +280,7 @@ void setup() {
 
 #if FLAPPER_LOG
   Serial.begin(115200);
+  Serial.setTxTimeoutMs(0);        // never block on a full USB buffer when no monitor is open
 #endif
   q = xQueueCreate(8, sizeof(Cmd));
 

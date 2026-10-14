@@ -41,6 +41,7 @@ button{margin-top:.6rem}.row{display:flex;gap:.5rem}h2{margin-top:1.6rem}small{c
 <small id=msg></small>
 <button type=submit>Save &amp; reboot</button>
 </form>
+<form method=post action=/api/reset onsubmit="return confirm('Erase Wi-Fi and all settings?')"><button type=submit>Reset to defaults</button></form>
 <script>
 const $=id=>document.getElementById(id);
 async function c(x){try{$('msg').textContent=await (await fetch('/api/cmd?c='+encodeURIComponent(x))).text()}catch(e){}}
@@ -93,12 +94,15 @@ static void handleSave() {
   strlcpy(c.ip,   server.arg("ip").c_str(),   sizeof c.ip);
   strlcpy(c.gw,   server.arg("gw").c_str(),   sizeof c.gw);
   strlcpy(c.mask, server.arg("mask").c_str(), sizeof c.mask);
-  c.port    = constrain(server.arg("port").toInt(), 1, 65535);
-  c.pollSec = constrain(server.arg("poll").toInt(), 1, 3600);
-  c.tune.strength = server.arg("str").toInt();
-  c.tune.freq     = server.arg("freq").toFloat();
-  c.tune.bias     = server.arg("bias").toInt();
-  c.tune.biasMode = server.arg("bmode").toInt();
+  // Only accept sane values; a blank/invalid field keeps what is already stored.
+  long port = server.arg("port").toInt();
+  if (port >= 1024 && port <= 65535) c.port = port;
+  long poll = server.arg("poll").toInt();
+  if (poll >= 1 && poll <= 3600) c.pollSec = poll;
+  if (server.arg("str").length())   c.tune.strength = server.arg("str").toInt();
+  if (server.arg("freq").length())  c.tune.freq     = server.arg("freq").toFloat();
+  if (server.arg("bias").length())  c.tune.bias     = server.arg("bias").toInt();
+  if (server.arg("bmode").length()) c.tune.biasMode = server.arg("bmode").toInt();
   tuneSanitize(c.tune);
   settingsSave(c);
   server.send(200, "text/html", "<meta name=viewport content=\"width=device-width\"><h2>Saved. Rebooting...</h2>");
@@ -117,6 +121,11 @@ void Portal::begin(Config &cfg, CmdHook h) {
   server.on("/api/state", HTTP_GET, sendState);
   server.on("/api/scan", HTTP_GET, sendScan);
   server.on("/api/save", HTTP_POST, handleSave);
+  server.on("/api/reset", HTTP_POST, []() {      // wipe saved settings back to defaults
+    settingsErase();
+    server.send(200, "text/html", "<meta name=viewport content=\"width=device-width\"><h2>Reset. Rebooting...</h2>");
+    restartAt = millis() + 1500;
+  });
   server.on("/api/cmd", HTTP_GET, []() {
     server.send(200, "text/plain", hook ? hook(server.arg("c")) : String("n/a"));
   });

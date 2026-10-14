@@ -24,4 +24,5 @@ struct Config {
 
 void settingsLoad(Config &c);
 void settingsSave(const Config &c);
+void settingsErase();
 void tuneSanitize(Tune &t);
