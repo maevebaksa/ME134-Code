@@ -1,0 +1,85 @@
+# ME134 flapping robot controller (XIAO ESP32S3, PlatformIO)
+
+Wireless state control over Wi-Fi UDP, a Wi-Fi setup portal, adjustable left/right bias, and aggressive power saving.
+
+## Build / flash
+
+```
+pio run -t upload
+pio device monitor
+```
+
+Uses the pioarduino platform (Arduino core 3.x) because the reference code uses the `ledcAttach()` API.
+
+## Wiring (same as the reference sketches)
+
+| Signal | XIAO pin |
+|---|---|
+| H-bridge IN1 | D0 |
+| H-bridge IN2 | D1 |
+| H-bridge EEP (HIGH = awake) | D9 |
+
+## First-time Wi-Fi setup
+
+1. Power the board. With no saved network it opens the portal automatically.
+   (Any time later: press **BOOT** within 2 s of power-up/reset, or send the UDP command `portal`. Don't hold BOOT *through* reset, that enters the bootloader.)
+2. Join Wi-Fi **Flapper-Setup**, password **flapper1234**. A captive page opens (or browse to `http://192.168.4.1`).
+3. Tap **Scan networks**, choose your network, enter the password. Use the class IP from the Canvas IP_assignment sheet with **static IP** ticked (gateway is the router, normally `192.168.0.1`). Static IP is the biggest single power saver, it skips DHCP on every reconnect.
+4. Use the Flap/Stop buttons and sliders to tune strength, frequency and bias live, then **Save & reboot**.
+
+The portal closes itself after 5 minutes and the robot deep-sleeps and retries.
+
+## States
+
+| State | What it does | Power |
+|---|---|---|
+| `flap` | Drives the H-bridge | motor-dominated |
+| `standby` | Motors off, H-bridge asleep (EEP low), Wi-Fi modem sleep + automatic CPU light sleep. Replies within about a beacon interval | low (mA range) |
+| `sleep` | Deep sleep. Wakes every `poll` seconds (default 10), reconnects with cached channel/BSSID, listens ~1 s, sleeps again | ~10 µA asleep, plus a short Wi-Fi burst per poll |
+
+Tip: set the router's DTIM interval to 3 or more, for lower standby current.
+
+## UDP commands (port 4210)
+
+Plain text, case-insensitive. The robot replies to the sender.
+
+| Command | Action |
+|---|---|
+| `1` / `flap` | Flap |
+| `2` / `standby` / `stop` | Stop motors, stay connected |
+| `3` / `sleep` | Deep sleep |
+| `4` / `wake` | Leave sleep, go to standby |
+| `bias <-100..100>` | Negative = left, positive = right. Also `left N`, `right N`, `center` |
+| `mode time` / `mode amp` | Bias shifts stroke time (default) or stroke strength |
+| `strength <0..100>` | PWM duty % |
+| `freq <hz>` | Flap cycles per second (2.5 = the reference 200 ms + 200 ms) |
+| `poll <s>` | Deep-sleep wake interval (longer = less power, slower wake) |
+| `save` | Store current tuning to flash |
+| `status` | Reply with state, tuning, RSSI, IP |
+| `portal` / `reboot` | Open setup portal / restart |
+
+Runtime tuning changes survive deep sleep but are only written to flash by `save` (or the portal).
+
+A sleeping robot only listens briefly, so use the helper, which repeats until it gets an answer:
+
+```
+python tools/send.py 192.168.0.50 wake
+python tools/send.py 192.168.0.50 flap
+python tools/send.py 192.168.0.50 "bias -30"
+```
+
+From MATLAB: `u = udpport("datagram"); write(u, "flap", "uint8", "192.168.0.50", 4210);`
+(for a sleeping robot, call `write` in a loop until you see a reply).
+
+## How bias works
+
+One stroke is IN1 ("left" stroke), the other IN2 ("right" stroke). In `time` mode bias shifts the dwell time between them (frequency unchanged). In `amp` mode the opposite stroke is weakened instead. If left/right come out reversed on your robot, negate the bias or swap the IN1/IN2 wires.
+
+## Power-saving choices
+
+- CPU 80 MHz, automatic light sleep, Wi-Fi modem sleep in standby/flap
+- Main loop blocks on a queue (event-driven UDP via AsyncUDP), no polling
+- PWM peripheral is detached whenever not flapping so light sleep is allowed
+- H-bridge held asleep (EEP low) except while flapping; pins latched through deep sleep
+- Deep-sleep polling with cached BSSID/channel and static IP for ~sub-second reconnects
+- Web server and AP exist only while the portal is open
