@@ -17,6 +17,9 @@
 #include <AsyncUDP.h>
 #include <esp_sleep.h>
 #include <esp_pm.h>
+#if __has_include("secrets.h")
+#include "secrets.h"      // DEFAULT_WIFI_SSID / DEFAULT_WIFI_PASS (not committed; see secrets.example.h)
+#endif
 #include "settings.h"
 #include "motor.h"
 #include "portal.h"
@@ -35,11 +38,13 @@ static const uint32_t CONNECT_MS      = 15000;   // cold-boot connect timeout be
 static const uint32_t POLL_CONNECT_MS = 6000;    // connect budget during a deep-sleep poll
 static const uint32_t POLL_LISTEN_MS  = 1000;    // listen window per poll
 static const uint32_t BOOT_BTN_MS     = 2000;    // press BOOT within this long after power-up for the portal
+static const uint32_t LINK_LOST_MS    = 90000;   // idle with no Wi-Fi this long -> open the portal
 
 struct RtcData {
   uint32_t magic;
   uint8_t  state;
   bool     haveNet;
+  uint8_t  net;          // index into netList() that last connected
   bool     haveTune;
   uint8_t  channel;
   uint8_t  bssid[6];
@@ -62,28 +67,28 @@ static bool wantSleep = false, wantReboot = false, wantPortal = false;
 
 // ---------------------------------------------------------------- Wi-Fi
 
-static bool wifiConnect(uint32_t totalMs, bool fast) {
+static bool wifiConnect(const char *ssid, const char *pass, bool useStatic, uint32_t totalMs, bool fast) {
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
   WiFi.setTxPower(WIFI_POWER_11dBm);
-  if (cfg.useStatic) {
-    IPAddress ip, gw, mask;
-    if (ip.fromString(cfg.ip) && gw.fromString(cfg.gw) && mask.fromString(cfg.mask))
-      WiFi.config(ip, gw, mask, gw);
-  }
+  IPAddress ip, gw, mask;
+  if (useStatic && ip.fromString(cfg.ip) && gw.fromString(cfg.gw) && mask.fromString(cfg.mask))
+    WiFi.config(ip, gw, mask, gw);
+  else
+    WiFi.config(IPAddress(), IPAddress(), IPAddress());     // DHCP
 
   uint32_t t0 = millis();
   bool useCache = fast && rtc.haveNet;
-  if (useCache) WiFi.begin(cfg.ssid, cfg.pass, rtc.channel, rtc.bssid);   // skips the channel scan
-  else          WiFi.begin(cfg.ssid, cfg.pass);
+  if (useCache) WiFi.begin(ssid, pass, rtc.channel, rtc.bssid);   // skips the channel scan
+  else          WiFi.begin(ssid, pass);
 
   uint32_t limit = useCache ? min(totalMs, (uint32_t)3000) : totalMs;
   while (WiFi.status() != WL_CONNECTED && millis() - t0 < limit) delay(10);
 
   if (WiFi.status() != WL_CONNECTED && useCache) {          // router moved/changed channel: full scan
     WiFi.disconnect();
-    WiFi.begin(cfg.ssid, cfg.pass);
+    WiFi.begin(ssid, pass);
     while (WiFi.status() != WL_CONNECTED && millis() - t0 < totalMs) delay(10);
   }
   if (WiFi.status() != WL_CONNECTED) return false;
@@ -91,8 +96,35 @@ static bool wifiConnect(uint32_t totalMs, bool fast) {
   rtc.haveNet = true;
   rtc.channel = WiFi.channel();
   memcpy(rtc.bssid, WiFi.BSSID(), 6);
-  LOG("WiFi up %s in %lu ms\n", WiFi.localIP().toString().c_str(), millis() - t0);
+  LOG("WiFi '%s' up %s in %lu ms\n", ssid, WiFi.localIP().toString().c_str(), millis() - t0);
   return true;
+}
+
+// Networks to try, in order: the compiled-in default (src/secrets.h), then the one saved via the portal.
+struct Net { const char *ssid, *pass; bool useStatic; };
+
+static int netList(Net out[2]) {
+  int n = 0;
+#ifdef DEFAULT_WIFI_SSID
+  if (DEFAULT_WIFI_SSID[0]) out[n++] = {DEFAULT_WIFI_SSID, DEFAULT_WIFI_PASS, false};
+#endif
+  if (cfg.ssid[0] && !(n && !strcmp(out[0].ssid, cfg.ssid))) out[n++] = {cfg.ssid, cfg.pass, cfg.useStatic};
+  return n;
+}
+
+// fast (deep-sleep poll): retry whichever network worked last time first, using the cached channel/BSSID.
+static bool connectAny(uint32_t perNetMs, bool fast) {
+  Net l[2];
+  int n = netList(l);
+  for (int i = 0; i < n; i++) {
+    int idx = fast ? (rtc.net + i) % n : i;
+    if (wifiConnect(l[idx].ssid, l[idx].pass, l[idx].useStatic, perNetMs, fast && i == 0)) {
+      rtc.net = idx;
+      return true;
+    }
+    rtc.haveNet = false;                                    // cached BSSID belongs to the other network
+  }
+  return false;
 }
 
 static void startUdp() {
@@ -215,6 +247,14 @@ static void reply(const Cmd &c, const String &r) {
   LOG("tx %u/%u to %s:%u\n", (unsigned)n, (unsigned)r.length(), c.ip.toString().c_str(), c.port);
 }
 
+static void openPortal() {
+  Motor::flapStop();
+  state = ST_STANDBY;
+  if (udpUp) { udp.close(); udpUp = false; }
+  WiFi.disconnect(true, false);
+  Portal::begin(cfg, portalHook);
+}
+
 // Handle one received command and any follow-up actions (sleep/reboot/portal).
 static void process(const Cmd &c) {
   LOG("rx '%s'\n", c.text);
@@ -225,20 +265,24 @@ static void process(const Cmd &c) {
   if (wantPortal) {
     wantPortal = false;
     delay(40);
-    Motor::flapStop();
-    state = ST_STANDBY;
-    udp.close();
-    udpUp = false;
-    WiFi.disconnect(true, false);
-    Portal::begin(cfg, portalHook);
+    openPortal();
   }
+}
+
+// If an idle robot loses its Wi-Fi for a while, pop up the setup portal so it can be pointed at a new network.
+// (The portal closes itself after 5 min and the robot deep-sleeps and retries.)
+static uint32_t linkDownSince = 0;
+static void checkLink() {
+  if (state != ST_STANDBY || WiFi.status() == WL_CONNECTED) { linkDownSince = 0; return; }
+  if (!linkDownSince) linkDownSince = millis();
+  else if (millis() - linkDownSince > LINK_LOST_MS) { linkDownSince = 0; LOG("link lost, opening portal\n"); openPortal(); }
 }
 
 // ---------------------------------------------------------------- boot flows
 
 // Deep-sleep wake: fast reconnect, listen briefly, go back to sleep unless told otherwise.
 static void pollWindow() {
-  if (!cfg.ssid[0] || !wifiConnect(POLL_CONNECT_MS, true)) goSleep();
+  if (!connectAny(POLL_CONNECT_MS, true)) goSleep();
   startUdp();
   uint32_t t0 = millis();
   while (millis() - t0 < POLL_LISTEN_MS) {
@@ -291,7 +335,7 @@ void setup() {
     pollWindow();                                       // returns only if we were woken
   } else {
     bool forcePortal = !timerWake && bootButtonPressed();
-    if (forcePortal || !cfg.ssid[0] || !wifiConnect(CONNECT_MS, false)) {
+    if (forcePortal || !connectAny(CONNECT_MS, false)) {
       LOG("starting setup portal\n");
       Portal::begin(cfg, portalHook);
       return;
@@ -313,6 +357,8 @@ void loop() {
   uint32_t w = Motor::msToNext();
   Cmd c;
   // Blocks (and lets the CPU light-sleep) until a packet arrives or the next stroke edge.
-  if (xQueueReceive(q, &c, w == UINT32_MAX ? portMAX_DELAY : pdMS_TO_TICKS(w)) == pdTRUE) process(c);
+  // (idle wake-up every 10 s only to check the Wi-Fi link)
+  if (xQueueReceive(q, &c, w == UINT32_MAX ? pdMS_TO_TICKS(10000) : pdMS_TO_TICKS(w)) == pdTRUE) process(c);
+  checkLink();
   Motor::service();
 }
