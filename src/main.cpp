@@ -253,6 +253,9 @@ static void pollWindow() {
 }
 
 static bool bootButtonPressed() {
+#if !FLAPPER_BOOT_BUTTON
+  return false;                                         // BOOT ignored (e.g. a stuck button)
+#endif
   pinMode(0, INPUT_PULLUP);                             // BOOT button, GPIO0
   uint32_t t0 = millis();
   while (millis() - t0 < BOOT_BTN_MS) {

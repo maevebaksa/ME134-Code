@@ -11,11 +11,11 @@ struct Tune {
 };
 
 struct Config {
-  char     ssid[33] = {0};
-  char     pass[65] = {0};
-  bool     useStatic = false;       // static IP skips DHCP: much faster/cheaper reconnects
-  char     ip[16]   = {0};
-  char     gw[16]   = {0};
+  char     ssid[33] = "Kollective";
+  char     pass[65] = "at_tufts";
+  bool     useStatic = true;       // static IP skips DHCP: much faster/cheaper reconnects
+  char     ip[16]   = "192.168.0.110";
+  char     gw[16]   = "192.168.0.1";
   char     mask[16] = "255.255.255.0";
   uint16_t port     = 4210;
   uint16_t pollSec  = 10;           // deep-sleep wake interval to check for a "wake" packet

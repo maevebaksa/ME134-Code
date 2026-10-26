@@ -8,7 +8,7 @@ function robot_gui(ip, port)
 % answers (it only listens briefly every poll interval), so "Wake" can take up to the
 % poll time (default 10 s).
 
-if nargin < 1, ip = "10.213.246.30"; end
+if nargin < 1, ip = "192.168.0.110"; end
 if nargin < 2, port = 4210; end
 
 u = udpport("datagram");
