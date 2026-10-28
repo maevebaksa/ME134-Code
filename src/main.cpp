@@ -67,14 +67,15 @@ static bool wantSleep = false, wantReboot = false, wantPortal = false;
 
 // ---------------------------------------------------------------- Wi-Fi
 
-static bool wifiConnect(const char *ssid, const char *pass, bool useStatic, uint32_t totalMs, bool fast) {
+static bool wifiConnect(const char *ssid, const char *pass, const char *sip, const char *sgw, const char *smask,
+                        uint32_t totalMs, bool fast) {
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
   WiFi.setTxPower(WIFI_POWER_11dBm);
   IPAddress ip, gw, mask;
-  if (useStatic && ip.fromString(cfg.ip) && gw.fromString(cfg.gw) && mask.fromString(cfg.mask))
-    WiFi.config(ip, gw, mask, gw);
+  if (sip && sip[0] && ip.fromString(sip) && gw.fromString(sgw) && mask.fromString(smask))
+    WiFi.config(ip, gw, mask, gw);                          // static IP: no DHCP wait on every reconnect
   else
     WiFi.config(IPAddress(), IPAddress(), IPAddress());     // DHCP
 
@@ -96,34 +97,63 @@ static bool wifiConnect(const char *ssid, const char *pass, bool useStatic, uint
   rtc.haveNet = true;
   rtc.channel = WiFi.channel();
   memcpy(rtc.bssid, WiFi.BSSID(), 6);
-  LOG("WiFi '%s' up %s in %lu ms\n", ssid, WiFi.localIP().toString().c_str(), millis() - t0);
+  LOG("WiFi '%s' up %s gw %s mask %s in %lu ms\n", ssid, WiFi.localIP().toString().c_str(),
+      WiFi.gatewayIP().toString().c_str(), WiFi.subnetMask().toString().c_str(), millis() - t0);
   return true;
 }
 
-// Networks to try, in order: the compiled-in default (src/secrets.h), then the one saved via the portal.
-struct Net { const char *ssid, *pass; bool useStatic; };
+// Known networks, in priority order: KNOWN_NETWORKS from src/secrets.h, then the one saved via the portal.
+struct Net { const char *ssid, *pass, *ip, *gw, *mask; };   // ip/gw/mask null = DHCP
 
-static int netList(Net out[2]) {
-  int n = 0;
-#ifdef DEFAULT_WIFI_SSID
-  if (DEFAULT_WIFI_SSID[0]) out[n++] = {DEFAULT_WIFI_SSID, DEFAULT_WIFI_PASS, false};
+#ifdef KNOWN_NETWORKS
+static const Net KNOWN[] = KNOWN_NETWORKS;
+static const int NKNOWN = sizeof(KNOWN) / sizeof(KNOWN[0]);
+#else
+static const Net KNOWN[1] = {{"", "", nullptr, nullptr, nullptr}};
+static const int NKNOWN = 0;
 #endif
-  if (cfg.ssid[0] && !(n && !strcmp(out[0].ssid, cfg.ssid))) out[n++] = {cfg.ssid, cfg.pass, cfg.useStatic};
+static const int MAX_NETS = 12;
+
+static int netList(Net out[MAX_NETS]) {
+  int n = 0;
+  for (int i = 0; i < NKNOWN && n < MAX_NETS - 1; i++)
+    if (KNOWN[i].ssid[0]) out[n++] = KNOWN[i];
+  bool dup = false;
+  for (int i = 0; i < n; i++) dup |= !strcmp(out[i].ssid, cfg.ssid);
+  if (cfg.ssid[0] && !dup) out[n++] = {cfg.ssid, cfg.pass, cfg.useStatic ? cfg.ip : nullptr, cfg.gw, cfg.mask};
   return n;
 }
 
-// fast (deep-sleep poll): retry whichever network worked last time first, using the cached channel/BSSID.
+// Deep-sleep poll: retry whichever network worked last time, using its cached channel/BSSID (no scan).
+// Otherwise (and as the fallback): scan once, then try the known networks that are in range, in priority order.
 static bool connectAny(uint32_t perNetMs, bool fast) {
-  Net l[2];
+  Net l[MAX_NETS];
   int n = netList(l);
-  for (int i = 0; i < n; i++) {
-    int idx = fast ? (rtc.net + i) % n : i;
-    if (wifiConnect(l[idx].ssid, l[idx].pass, l[idx].useStatic, perNetMs, fast && i == 0)) {
+  if (n == 0) return false;
+
+  if (fast) {
+    int idx = rtc.net < n ? rtc.net : 0;
+    if (wifiConnect(l[idx].ssid, l[idx].pass, l[idx].ip, l[idx].gw, l[idx].mask, min(perNetMs, (uint32_t)4000), true)) {
       rtc.net = idx;
       return true;
     }
-    rtc.haveNet = false;                                    // cached BSSID belongs to the other network
+    rtc.haveNet = false;
   }
+
+  WiFi.mode(WIFI_STA);
+  int found = WiFi.scanNetworks();
+  for (int i = 0; i < n; i++) {
+    bool inRange = false;
+    for (int k = 0; k < found; k++) inRange |= (WiFi.SSID(k) == l[i].ssid);
+    LOG("trying '%s'%s\n", l[i].ssid, inRange ? "" : " (not seen in scan, short try)");
+    uint32_t ms = inRange ? perNetMs : min(perNetMs, (uint32_t)4000);   // hidden SSIDs / missed scans still get a go
+    if (wifiConnect(l[i].ssid, l[i].pass, l[i].ip, l[i].gw, l[i].mask, ms, false)) {
+      rtc.net = i;
+      WiFi.scanDelete();
+      return true;
+    }
+  }
+  WiFi.scanDelete();
   return false;
 }
 
