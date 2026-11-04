@@ -8,7 +8,7 @@ static const int PWM_FREQ = 6000;
 static const int PWM_RES  = 8;
 
 static Tune     tune;
-static bool     running = false;
+static bool     flapActive = false;
 static uint8_t  phase = 0;      // 0 = IN1 stroke ("left"), 1 = IN2 stroke ("right")
 static uint32_t phaseEnd = 0;
 
@@ -63,25 +63,27 @@ void Motor::flapStart(const Tune &t) {
   ledcWrite(IN1, 0);
   ledcWrite(IN2, 0);
   delay(2);                                    // driver wake-up time
-  running = true;
+  flapActive = true;
   phase = 0;
   phaseEnd = millis();
   startPhase();
 }
 
 void Motor::flapStop() {
-  if (running) {
+  if (flapActive) {
     ledcWrite(IN1, 0);
     ledcWrite(IN2, 0);
     ledcDetach(IN1);
     ledcDetach(IN2);
-    running = false;
+    flapActive = false;
   }
   idlePins();
 }
 
+bool Motor::running() { return flapActive; }
+
 void Motor::service() {
-  if (!running) return;
+  if (!flapActive) return;
   if ((int32_t)(millis() - phaseEnd) >= 0) {
     phase ^= 1;
     startPhase();
@@ -89,7 +91,7 @@ void Motor::service() {
 }
 
 uint32_t Motor::msToNext() {
-  if (!running) return UINT32_MAX;
+  if (!flapActive) return UINT32_MAX;
   int32_t d = (int32_t)(phaseEnd - millis());
   return d > 0 ? d : 0;
 }

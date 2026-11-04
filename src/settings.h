@@ -10,6 +10,27 @@ struct Tune {
   uint8_t biasMode = 0;    // 0 = shift dwell time between strokes, 1 = shift stroke strength
 };
 
+// Yellow-square tracking (track mode). The tail frequency falls linearly from fmax (square just visible,
+// minPct of the view) to fmin (square almost at stopPct), and the tail stops completely at stopPct.
+struct VisionCfg {
+  float    fmax     = 10.0f;   // Hz when the square is small / far (area <= minPct)
+  float    fmin     = 0.8f;    // Hz once the square reaches slowPct
+  float    minPct   = 1.0f;    // below this % there is "no square" -> tail stops
+  float    slowPct  = 10.0f;   // speed ramps linearly from fmax (at minPct) down to fmin (at slowPct)
+  float    stopPct  = 50.0f;   // square covers this % of the view or more -> tail stops completely
+  uint16_t exposure = 1100;    // manual camera exposure, 0..1200 (higher = brighter)
+
+  // "Yellow" in HSV terms. Run the `calibrate` command with the square in the centre to fit these to your lighting.
+  float    hueLo    = 15.0f;   // degrees (0 red, 60 yellow, 120 green)
+  float    hueHi    = 75.0f;
+  float    satMin   = 0.40f;   // 0..1, how colourful a pixel must be
+  float    valMin   = 0.20f;   // 0..1, how bright
+
+  // White balance: auto, or manual R/G/B gains (1.0 = neutral). `whitecal` sets these from a white sheet of paper.
+  bool     wbManual = false;
+  float    gainR = 1.0f, gainG = 1.0f, gainB = 1.0f;
+};
+
 struct Config {
   char     ssid[33] = "Kollective";
   char     pass[65] = "at_tufts";
@@ -20,9 +41,11 @@ struct Config {
   uint16_t port     = 4210;
   uint16_t pollSec  = 10;           // deep-sleep wake interval to check for a "wake" packet
   Tune     tune;
+  VisionCfg vision;
 };
 
 void settingsLoad(Config &c);
 void settingsSave(const Config &c);
 void settingsErase();
 void tuneSanitize(Tune &t);
+void visionSanitize(VisionCfg &v);

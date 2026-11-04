@@ -23,6 +23,7 @@
 #include "settings.h"
 #include "motor.h"
 #include "portal.h"
+#include "vision.h"
 
 #if FLAPPER_LOG
 #define LOG(...) Serial.printf(__VA_ARGS__)
@@ -30,8 +31,8 @@
 #define LOG(...)
 #endif
 
-enum State : uint8_t { ST_STANDBY, ST_FLAP, ST_SLEEP };
-static const char *const STATE_NAME[] = {"standby", "flap", "sleep"};
+enum State : uint8_t { ST_STANDBY, ST_FLAP, ST_SLEEP, ST_TRACK };
+static const char *const STATE_NAME[] = {"standby", "flap", "sleep", "track"};
 
 static const uint32_t RTC_MAGIC       = 0xF1A9BEEF;
 static const uint32_t CONNECT_MS      = 15000;   // cold-boot connect timeout before opening the portal
@@ -56,6 +57,8 @@ struct Cmd {
   char     text[64];
   IPAddress ip;
   uint16_t port;
+  bool     internal = false;   // posted by the vision task: target flap rate in hz (0 = stop)
+  float    hz = 0;
 };
 
 static Config   cfg;
@@ -71,6 +74,8 @@ static bool wifiConnect(const char *ssid, const char *pass, const char *sip, con
                         uint32_t totalMs, bool fast) {
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
+  WiFi.disconnect();                                        // abandon any earlier attempt so config can be set
+  delay(100);
   WiFi.setAutoReconnect(true);
   WiFi.setTxPower(WIFI_POWER_11dBm);
   IPAddress ip, gw, mask;
@@ -189,14 +194,68 @@ static void enablePowerSave() {
 
 // ---------------------------------------------------------------- state
 
-static void setState(State s) {
-  if (s == state) return;
+static String handle(String s);   // defined below
+
+// Tuning commands the video page may run (never sleep/reboot/portal).
+static String visionCmd(const String &c) {
+  static const char *ok[] = {"calibrate", "whitecal", "wb", "gains", "hue", "fmax", "fmin", "stoparea",
+                             "slowarea", "min", "exposure", "sat", "val", "save", "status"};
+  for (const char *p : ok)
+    if (c.startsWith(p)) return handle(c);
+  return "n/a";
+}
+
+// Vision task -> main loop: the target flap rate changed (0 = stop the tail).
+static void visionTarget(float hz) {
+  Cmd c;
+  c.text[0] = 0;
+  c.port = 0;
+  c.internal = true;
+  c.hz = hz;
+  xQueueSend(q, &c, 0);
+}
+
+static void applyVisionHz(float hz) {
+  if (state != ST_TRACK) return;
+  if (hz <= 0) { Motor::flapStop(); return; }
+  Tune t = cfg.tune;                          // strength / bias come from the user, rate from the camera
+  t.freq = hz;
+  tuneSanitize(t);
+  if (Motor::running()) Motor::setTune(t); else Motor::flapStart(t);
+}
+
+// Track mode needs bandwidth and CPU: radio always on at full power, 240 MHz. Undone on exit.
+static bool enterTrack() {
+  setCpuFrequencyMhz(240);
+  WiFi.setSleep(false);
+  WiFi.setTxPower(WIFI_POWER_19_5dBm);
+  if (Vision::begin(cfg.vision, visionTarget, visionCmd)) return true;
+  WiFi.setTxPower(WIFI_POWER_11dBm);
+  applyWifiPs();
+  setCpuFrequencyMhz(80);
+  return false;
+}
+
+static void leaveTrack() {
+  Vision::end();
+  Motor::flapStop();
+  WiFi.setTxPower(WIFI_POWER_11dBm);
+  applyWifiPs();
+  setCpuFrequencyMhz(80);
+}
+
+static bool setState(State s) {
+  if (s == state) return true;
   if (state == ST_FLAP) Motor::flapStop();
+  if (state == ST_TRACK) leaveTrack();
   if (s == ST_FLAP) Motor::flapStart(cfg.tune);
+  if (s == ST_TRACK && !enterTrack()) { state = ST_STANDBY; return false; }
   state = s;
+  return true;
 }
 
 [[noreturn]] static void goSleep() {
+  if (state == ST_TRACK) leaveTrack();
   Motor::flapStop();
   state = ST_SLEEP;
   rtc.state = ST_SLEEP;
@@ -223,7 +282,14 @@ static String statusLine() {
            cfg.tune.biasMode ? "amp" : "time", cfg.pollSec, cfg.port, psLevel, (unsigned long)millis(),
            WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0,
            WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "-");
-  return String(b);
+  String s(b);
+  if (state == ST_TRACK) {
+    Vision::Info i = Vision::info();
+    char t[96];
+    snprintf(t, sizeof t, " area=%.1f%% tail=%.1fHz fps=%.0f seen=%u", i.areaPct, i.hz, i.fps, i.status);
+    s += t;
+  }
+  return s;
 }
 
 static void tuneChanged() {
@@ -244,6 +310,53 @@ static String handle(String s) {
   if (cmd == "1" || cmd == "flap")                          { setState(ST_FLAP);    return "ok flap"; }
   if (cmd == "2" || cmd == "standby" || cmd == "stop")      { setState(ST_STANDBY); return "ok standby"; }
   if (cmd == "4" || cmd == "wake")                          { setState(ST_STANDBY); return "ok awake (standby)"; }
+  if (cmd == "5" || cmd == "track") {
+    if (!setState(ST_TRACK)) return "err camera/PSRAM init failed";
+    return "ok track (video: http://" + WiFi.localIP().toString() + "/)";
+  }
+  // --- yellow tracking tuning (see README) ---
+  if (cmd == "calibrate" || cmd == "whitecal") {
+    char b[160];
+    bool ok = cmd == "calibrate" ? Vision::calibrateYellow(cfg.vision, b, sizeof b)
+                                 : Vision::whiteBalance(cfg.vision, b, sizeof b);
+    if (ok) Vision::setParams(cfg.vision);
+    return ok ? String(b) : String("err ") + b;
+  }
+  if (cmd == "wb" && arg.startsWith("auto")) { cfg.vision.wbManual = false; Vision::setParams(cfg.vision); return "ok white balance auto"; }
+  if (cmd == "gains") {                                       // gains <r> <g> <b>, 1.0 = neutral
+    float r, g, b;
+    if (sscanf(arg.c_str(), "%f %f %f", &r, &g, &b) != 3) return "err usage: gains <r> <g> <b>";
+    cfg.vision.gainR = r; cfg.vision.gainG = g; cfg.vision.gainB = b; cfg.vision.wbManual = true;
+    visionSanitize(cfg.vision);
+    Vision::setParams(cfg.vision);
+    return "ok gains";
+  }
+  if (cmd == "hue") {                                         // hue <lo> <hi>  (degrees, yellow = 60)
+    float lo, hi;
+    if (sscanf(arg.c_str(), "%f %f", &lo, &hi) != 2) return "err usage: hue <lo> <hi>";
+    cfg.vision.hueLo = lo; cfg.vision.hueHi = hi;
+    visionSanitize(cfg.vision);
+    Vision::setParams(cfg.vision);
+    return "ok hue " + String(cfg.vision.hueLo, 0) + ".." + String(cfg.vision.hueHi, 0);
+  }
+  if (cmd == "fmax" || cmd == "fmin" || cmd == "stoparea" || cmd == "slowarea" || cmd == "min" ||
+      cmd == "exposure" || cmd == "sat" || cmd == "val") {
+    if (cmd == "fmax") cfg.vision.fmax = v;
+    if (cmd == "fmin") cfg.vision.fmin = v;
+    if (cmd == "stoparea") cfg.vision.stopPct = v;
+    if (cmd == "slowarea") cfg.vision.slowPct = v;
+    if (cmd == "min") cfg.vision.minPct = v;
+    if (cmd == "exposure") cfg.vision.exposure = (int)v;
+    if (cmd == "sat") cfg.vision.satMin = v;
+    if (cmd == "val") cfg.vision.valMin = v;
+    visionSanitize(cfg.vision);
+    Vision::setParams(cfg.vision);
+    char b[160];
+    snprintf(b, sizeof b, "ok track fmax=%.1f fmin=%.1f min=%.1f%% slow=%.1f%% stop=%.0f%% exposure=%u hue=%.0f..%.0f sat>=%.2f val>=%.2f",
+             cfg.vision.fmax, cfg.vision.fmin, cfg.vision.minPct, cfg.vision.slowPct, cfg.vision.stopPct,
+             cfg.vision.exposure, cfg.vision.hueLo, cfg.vision.hueHi, cfg.vision.satMin, cfg.vision.valMin);
+    return String(b);
+  }
   if (cmd == "3" || cmd == "sleep") {
     wantSleep = true;
     return "ok sleep (polling every " + String(cfg.pollSec) + " s)";
@@ -278,6 +391,7 @@ static void reply(const Cmd &c, const String &r) {
 }
 
 static void openPortal() {
+  if (state == ST_TRACK) leaveTrack();
   Motor::flapStop();
   state = ST_STANDBY;
   if (udpUp) { udp.close(); udpUp = false; }
@@ -287,6 +401,7 @@ static void openPortal() {
 
 // Handle one received command and any follow-up actions (sleep/reboot/portal).
 static void process(const Cmd &c) {
+  if (c.internal) { applyVisionHz(c.hz); return; }
   LOG("rx '%s'\n", c.text);
   String r = handle(c.text);
   reply(c, r);
@@ -373,6 +488,9 @@ void setup() {
   }
   startUdp();
   enablePowerSave();
+#if FLAPPER_AUTOSTART_TRACK
+  if (!timerWake && state == ST_STANDBY && !setState(ST_TRACK)) LOG("track autostart failed\n");
+#endif
   LOG("%s\n", statusLine().c_str());
 }
 
