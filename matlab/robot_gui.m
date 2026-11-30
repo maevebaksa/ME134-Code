@@ -1,22 +1,26 @@
 function robot_gui(ip, port)
 % ROBOT_GUI  Control the flapping robot over Wi-Fi UDP.
 %   robot_gui                       % uses defaults below, edit IP in the window
-%   robot_gui("192.168.0.50", 4210)
+%   robot_gui("192.168.0.110", 4210)
 %
-% Buttons send flap / standby / sleep / wake. Sliders set strength, frequency and
-% left/right bias live. Commands to a sleeping robot are repeated every 150 ms until it
-% answers (it only listens briefly every poll interval), so "Wake" can take up to the
-% poll time (default 10 s).
+% Control mode (top row): UDP = manual control from this window, camera OFF (lowest power);
+% YELLOW = the robot follows a yellow square (bigger = slower tail, fills the view = stop);
+% APRILTAG = the tag ID in view picks the action (1 flap, 2 right, 3 left, 4 stop).
+% VIDEO opens the robot's live video page in your browser (camera modes only).
+%
+% Flap / standby / sleep / wake, sliders for strength, frequency and left/right bias. Commands to a sleeping
+% robot are repeated every 150 ms until it answers (it only listens briefly every poll interval), so "Wake"
+% can take up to the poll time (default 10 s).
 
 if nargin < 1, ip = "192.168.0.110"; end
 if nargin < 2, port = 4210; end
 
 u = udpport("datagram");
 
-fig = uifigure("Name", "Flapper control", "Position", [100 100 420 560], ...
+fig = uifigure("Name", "Flapper control", "Position", [100 100 440 640], ...
     "CloseRequestFcn", @(~,~) closeAll());
-g = uigridlayout(fig, [9 4]);
-g.RowHeight = {30, 40, 40, 30, 30, 30, 30, 30, '1x'};
+g = uigridlayout(fig, [10 4]);
+g.RowHeight = {30, 40, 40, 40, 30, 30, 30, 30, 30, '1x'};
 g.ColumnWidth = {80, '1x', '1x', '1x'};
 
 uilabel(g, "Text", "Robot IP");
@@ -24,37 +28,45 @@ ipField = uieditfield(g, "text", "Value", char(ip));
 ipField.Layout.Column = [2 3];
 portField = uieditfield(g, "numeric", "Value", port, "RoundFractionalValues", true);
 
-btnFlap    = mkBtn(2, 1, "FLAP",    "flap",    [0.30 0.69 0.31]);
-btnStandby = mkBtn(2, 2, "STANDBY", "standby", [0.96 0.76 0.05]);
-btnSleep   = mkBtn(2, 3, "SLEEP",   "sleep",   [0.38 0.49 0.55]);
-btnWake    = mkBtn(2, 4, "WAKE",    "wake",    [0.13 0.59 0.95]);
-btnFlap.Layout.Column = 1;  btnStandby.Layout.Column = 2;
-btnSleep.Layout.Column = 3; btnWake.Layout.Column = 4;
-% second button row: left / center / right / status
-bLeft   = mkBtn(3, 1, "< LEFT",  "left 40",  [0.9 0.9 0.9]);
-bCenter = mkBtn(3, 2, "CENTER",  "center",   [0.9 0.9 0.9]);
-bRight  = mkBtn(3, 3, "RIGHT >", "right 40", [0.9 0.9 0.9]);
-bStatus = mkBtn(3, 4, "Status",  "status",   [0.9 0.9 0.9]);
+% row 2: control mode
+mkBtn(2, 1, "UDP",      "udp",    [0.38 0.49 0.55]);
+mkBtn(2, 2, "YELLOW",   "yellow", [0.98 0.80 0.10]);
+mkBtn(2, 3, "APRILTAG", "tag",    [0.30 0.69 0.31]);
+vidBtn = uibutton(g, "Text", "VIDEO", "FontWeight", "bold", "BackgroundColor", [0.13 0.59 0.95], ...
+    "ButtonPushedFcn", @(~,~) openVideo());
+vidBtn.Layout.Row = 2; vidBtn.Layout.Column = 4;
 
-biasSl = mkSlider(4, "Bias L/R", [-100 100], 0, "bias %d");
-strSl  = mkSlider(5, "Strength", [0 100], 45, "strength %d");
-frqSl  = mkSlider(6, "Freq (Hz)", [0.5 10], 2.5, "freq %.1f");
+% row 3: manual states
+mkBtn(3, 1, "FLAP",    "flap",    [0.30 0.69 0.31]);
+mkBtn(3, 2, "STANDBY", "standby", [0.96 0.76 0.05]);
+mkBtn(3, 3, "SLEEP",   "sleep",   [0.38 0.49 0.55]);
+mkBtn(3, 4, "WAKE",    "wake",    [0.13 0.59 0.95]);
+% row 4: steering / status
+mkBtn(4, 1, "< LEFT",  "left 40",  [0.9 0.9 0.9]);
+mkBtn(4, 2, "CENTER",  "center",   [0.9 0.9 0.9]);
+mkBtn(4, 3, "RIGHT >", "right 40", [0.9 0.9 0.9]);
+mkBtn(4, 4, "Status",  "status",   [0.9 0.9 0.9]);
 
-uilabel(g, "Text", "Bias mode");
+mkSlider(5, "Bias L/R", [-100 100], 0, "bias %d");
+mkSlider(6, "Strength", [0 100], 45, "strength %d");
+mkSlider(7, "Freq (Hz)", [0.5 10], 2.5, "freq %.1f");
+
+lbl = uilabel(g, "Text", "Bias mode"); lbl.Layout.Row = 8;
 modeDd = uidropdown(g, "Items", ["time", "amp"], "Value", "time", ...
     "ValueChangedFcn", @(s,~) send("mode " + s.Value, 2));
-modeDd.Layout.Column = [2 3];
+modeDd.Layout.Row = 8; modeDd.Layout.Column = [2 3];
 saveBtn = uibutton(g, "Text", "Save to robot", "ButtonPushedFcn", @(~,~) send("save", 2));
+saveBtn.Layout.Row = 8; saveBtn.Layout.Column = 4;
 
-uilabel(g, "Text", "Poll (s)");
+lbl = uilabel(g, "Text", "Poll (s)"); lbl.Layout.Row = 9;
 pollField = uieditfield(g, "numeric", "Value", 10, "Limits", [1 3600], ...
     "ValueChangedFcn", @(s,~) send("poll " + round(s.Value), 2));
-pollField.Layout.Column = 2;
+pollField.Layout.Row = 9; pollField.Layout.Column = 2;
 portalBtn = uibutton(g, "Text", "Open Wi-Fi portal", "ButtonPushedFcn", @(~,~) send("portal", 2));
-portalBtn.Layout.Column = [3 4];
+portalBtn.Layout.Row = 9; portalBtn.Layout.Column = [3 4];
 
 logBox = uitextarea(g, "Editable", "off");
-logBox.Layout.Row = 9; logBox.Layout.Column = [1 4];
+logBox.Layout.Row = 10; logBox.Layout.Column = [1 4];
 addLog("Ready. Robot at " + ip + ":" + port);
 
     function b = mkBtn(row, col, txt, cmd, color)
@@ -76,7 +88,7 @@ addLog("Ready. Robot at " + ip + ":" + port);
 
     function t = retryFor(cmd)
         % commands that may need to catch a sleeping robot keep trying for a while
-        if any(startsWith(cmd, ["flap", "standby", "wake"])), t = 30; else, t = 2; end
+        if any(startsWith(cmd, ["flap", "standby", "wake", "udp", "yellow", "tag"])), t = 30; else, t = 2; end
     end
 
     function send(cmd, timeoutS)
@@ -91,13 +103,34 @@ addLog("Ready. Robot at " + ip + ":" + port);
             pause(0.15);
             if u.NumDatagramsAvailable > 0
                 d = read(u, 1, "uint8");
-                addLog("< " + string(char(d.Data)));
+                reply = string(char(d.Data));
+                addLog("< " + reply);
+                showMode(reply);
                 return
             end
             drawnow;
             if ~isvalid(fig), return; end
         end
         addLog("  no reply (asleep and out of poll window, wrong IP, or off)");
+    end
+
+    function showMode(reply)
+        % "status" replies contain control=udp|yellow|tag; mode-switch replies say which mode they started
+        tok = regexp(reply, "control=(\w+)", "tokens", "once");
+        if ~isempty(tok)
+            fig.Name = "Flapper control - " + upper(string(tok{1})) + " mode";
+        elseif contains(reply, "UDP mode")
+            fig.Name = "Flapper control - UDP mode";
+        elseif contains(reply, "yellow mode")
+            fig.Name = "Flapper control - YELLOW mode";
+        elseif contains(reply, "tag mode")
+            fig.Name = "Flapper control - APRILTAG mode";
+        end
+    end
+
+    function openVideo()
+        web("http://" + string(ipField.Value) + "/", "-browser");
+        addLog("Opened http://" + string(ipField.Value) + "/ (works in YELLOW and APRILTAG modes)");
     end
 
     function addLog(msg)
