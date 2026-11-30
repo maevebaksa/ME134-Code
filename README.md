@@ -83,6 +83,29 @@ One stroke is IN1 ("left" stroke), the other IN2 ("right" stroke). In `time` mod
 - Deep-sleep polling with cached BSSID/channel and static IP for ~sub-second reconnects
 - Web server and AP exist only while the portal is open
 
+## Milestone 6/7: camera modes (XIAO ESP32S3 Sense, OV3660)
+
+Both modes serve live video over Wi-Fi: `http://<robot-ip>/` (page with status + controls), `http://<robot-ip>:81/stream`
+(raw MJPEG for a browser, VLC or OpenCV), `/status` (JSON), `/capture` (one JPEG). Desktop overlay viewer:
+`python tools/view.py <robot-ip>`. The camera, web servers and 240 MHz CPU only run while a camera mode is active.
+Pick the mode a power-up starts with `boot standby|track|tag` then `save` (default: `tag`).
+
+**`track` (5), yellow square.** Tail frequency falls linearly from `fmax` (square just visible, `min` % of the view)
+to `fmin` at `slowarea` % (default 10), stays slow up to `stoparea` % (default 50) and then the tail stops completely.
+No square for 0.4 s also stops it. Detection is hue-based; `calibrate` fits it to your lighting with the square centred.
+*Camera lock:* exposure and gain are fixed, and white balance freezes ~1.5 s after start, so lighting changes can't
+shift the square's hue. `unlock` returns white balance, exposure and gain to automatic, `lock` freezes them again at
+their current values. `whitecal` (white paper, centred) sets manual white-balance gains; `wb auto` frees only white balance.
+Other commands: `fmax`, `fmin`, `min`, `slowarea`, `stoparea`, `exposure`, `hue lo hi`, `sat`, `val`, `gains r g b`, `save`.
+
+**`tag` (6), AprilTag tag36h11** (library: raspiduino/apriltag-esp32). Default actions: ID 1 flap, ID 2 turn right,
+ID 3 turn left, ID 4 stop (`tagmap 1 2 3 4`, `-1` = unused). Turning is flapping with a `tagturn` bias (default 60).
+The last action is held `taghold` ms (2500) after the tag disappears, then the tail stops. A stop tag always wins; with
+several tags the biggest one wins. Pose per tag (up to 4): distance, camera position x/y/z in the tag's frame (m) and
+yaw/pitch/roll (deg), shown on the page, in `/status` and in the UDP `status` reply. Set `tagsize <cm>` (the provided
+PDF prints a 17.27 cm black square at 100 % scale) and calibrate the focal length once with the tag straight on at a
+known distance: `calibtag <cm>`. `tagdecimate 4` is about twice as fast but misses small/far tags, `tagflip 0|1` flips the image.
+
 ## Android app
 
 `android/` is a native Kotlin / Jetpack Compose app (Material 3, dynamic colour, dark mode): mode tiles (Flap / Standby / Sleep / Wake), steering slider with Left / Center / Right, strength and frequency sliders, a **Find** button that discovers the robot by UDP broadcast (handy because hotspot IPs change), poll interval, Save tuning, Wi-Fi portal, flip-left/right, and a log.

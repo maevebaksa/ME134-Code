@@ -31,6 +31,20 @@ struct VisionCfg {
   float    gainR = 1.0f, gainG = 1.0f, gainB = 1.0f;
 };
 
+// AprilTag mode (tag36h11): which tag ID does what, plus the numbers pose estimation needs.
+struct TagCfg {
+  float   size  = 0.1727f;   // black square edge in metres (the provided PDF prints 6.8 in = 172.7 mm at 100 %)
+  float   fx = 520, fy = 520, cx = 320, cy = 240;   // camera intrinsics in pixels, VGA. `calibtag` fits fx/fy.
+  int8_t  idFlap = 1;        // -1 = unused
+  int8_t  idRight = 2;
+  int8_t  idLeft = 3;
+  int8_t  idStop = 4;
+  int8_t  turnBias = 60;     // |bias| used while turning (0..100)
+  uint16_t holdMs = 2500;    // keep the last action this long after the tag is lost, then stop
+  float   decimate = 2.0f;   // 2 = good range, 4 = about twice as fast but misses small/far tags
+  bool    vflip = true;      // the milestone sketch flips the image vertically for the XIAO mount
+};
+
 struct Config {
   char     ssid[33] = "Kollective";
   char     pass[65] = "at_tufts";
@@ -42,6 +56,8 @@ struct Config {
   uint16_t pollSec  = 10;           // deep-sleep wake interval to check for a "wake" packet
   Tune     tune;
   VisionCfg vision;
+  TagCfg   tag;
+  uint8_t  bootState = 2;           // what a power-up starts: 0 standby, 1 yellow tracking, 2 AprilTag
 };
 
 void settingsLoad(Config &c);
@@ -49,3 +65,4 @@ void settingsSave(const Config &c);
 void settingsErase();
 void tuneSanitize(Tune &t);
 void visionSanitize(VisionCfg &v);
+void tagSanitize(TagCfg &t);

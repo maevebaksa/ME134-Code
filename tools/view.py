@@ -47,6 +47,24 @@ while True:
 
     h, w = img.shape[:2]
     s = status
+    if "tags" in s:                                   # AprilTag mode: draw the detected tags and their pose
+        import numpy as np
+        for t in s["tags"]:
+            pts = np.array(t["c"], dtype=np.int32)
+            cv2.polylines(img, [pts], True, (0, 255, 0), 3)
+            cv2.putText(img, f"ID {t['id']}  {t['d']:.2f} m", (pts[0][0], pts[0][1] - 10),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+            cv2.putText(img, f"yaw {t['yaw']:.0f} pitch {t['pitch']:.0f} roll {t['roll']:.0f}", (pts[0][0], pts[0][1] + 20),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
+        acts = ["STOP", "FLAP", "TURN LEFT", "TURN RIGHT"]
+        cv2.rectangle(img, (0, 0), (w, 40), (0, 0, 0), -1)
+        label = ("TAGS " + ", ".join(str(t["id"]) for t in s["tags"])) if s["tags"] else "no tag"
+        cv2.putText(img, f"{label}  ->  {acts[s['action']]}   detect {s['ms']} ms", (12, 28),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0) if s["tags"] else (0, 0, 220), 2)
+        cv2.imshow("Flapper vision", img)
+        if (cv2.waitKey(1) & 0xFF) in (27, ord("q")):
+            break
+        continue
     col = COLORS.get(s["status"], (255, 255, 255))
     cv2.rectangle(img, (0, 0), (w, 70), (0, 0, 0), -1)
     cv2.putText(img, NAMES.get(s["status"], "?"), (16, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.9, col, 2)

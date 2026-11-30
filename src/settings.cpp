@@ -24,6 +24,17 @@ void visionSanitize(VisionCfg &v) {
   v.gainB    = constrain(v.gainB, 0.25f, 3.9f);
 }
 
+void tagSanitize(TagCfg &t) {
+  t.size     = constrain(t.size, 0.01f, 2.0f);
+  t.fx       = constrain(t.fx, 100.0f, 3000.0f);
+  t.fy       = constrain(t.fy, 100.0f, 3000.0f);
+  t.cx       = constrain(t.cx, 0.0f, 640.0f);
+  t.cy       = constrain(t.cy, 0.0f, 480.0f);
+  t.turnBias = constrain((int)t.turnBias, 0, 100);
+  t.holdMs   = constrain((int)t.holdMs, 200, 30000);
+  t.decimate = constrain(t.decimate, 1.0f, 8.0f);
+}
+
 void settingsLoad(Config &c) {
   Preferences p;
   p.begin("flapper", false);
@@ -56,6 +67,21 @@ void settingsLoad(Config &c) {
   c.vision.gainG    = p.getFloat("vgg", c.vision.gainG);
   c.vision.gainB    = p.getFloat("vgb", c.vision.gainB);
   visionSanitize(c.vision);
+  c.tag.size     = p.getFloat("tsize", c.tag.size);
+  c.tag.fx       = p.getFloat("tfx", c.tag.fx);
+  c.tag.fy       = p.getFloat("tfy", c.tag.fy);
+  c.tag.cx       = p.getFloat("tcx", c.tag.cx);
+  c.tag.cy       = p.getFloat("tcy", c.tag.cy);
+  c.tag.idFlap   = p.getChar("tif", c.tag.idFlap);
+  c.tag.idRight  = p.getChar("tir", c.tag.idRight);
+  c.tag.idLeft   = p.getChar("til", c.tag.idLeft);
+  c.tag.idStop   = p.getChar("tis", c.tag.idStop);
+  c.tag.turnBias = p.getChar("tturn", c.tag.turnBias);
+  c.tag.holdMs   = p.getUShort("thold", c.tag.holdMs);
+  c.tag.decimate = p.getFloat("tdec", c.tag.decimate);
+  c.tag.vflip    = p.getBool("tflip", c.tag.vflip);
+  tagSanitize(c.tag);
+  c.bootState    = p.getUChar("boot", c.bootState);
   p.end();
 }
 
@@ -95,5 +121,19 @@ void settingsSave(const Config &c) {
   p.putFloat("vgr", c.vision.gainR);
   p.putFloat("vgg", c.vision.gainG);
   p.putFloat("vgb", c.vision.gainB);
+  p.putFloat("tsize", c.tag.size);
+  p.putFloat("tfx", c.tag.fx);
+  p.putFloat("tfy", c.tag.fy);
+  p.putFloat("tcx", c.tag.cx);
+  p.putFloat("tcy", c.tag.cy);
+  p.putChar("tif", c.tag.idFlap);
+  p.putChar("tir", c.tag.idRight);
+  p.putChar("til", c.tag.idLeft);
+  p.putChar("tis", c.tag.idStop);
+  p.putChar("tturn", c.tag.turnBias);
+  p.putUShort("thold", c.tag.holdMs);
+  p.putFloat("tdec", c.tag.decimate);
+  p.putBool("tflip", c.tag.vflip);
+  p.putUChar("boot", c.bootState);
   p.end();
 }

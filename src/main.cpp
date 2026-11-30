@@ -24,6 +24,7 @@
 #include "motor.h"
 #include "portal.h"
 #include "vision.h"
+#include "tags.h"
 
 #if FLAPPER_LOG
 #define LOG(...) Serial.printf(__VA_ARGS__)
@@ -31,8 +32,8 @@
 #define LOG(...)
 #endif
 
-enum State : uint8_t { ST_STANDBY, ST_FLAP, ST_SLEEP, ST_TRACK };
-static const char *const STATE_NAME[] = {"standby", "flap", "sleep", "track"};
+enum State : uint8_t { ST_STANDBY, ST_FLAP, ST_SLEEP, ST_TRACK, ST_TAG };
+static const char *const STATE_NAME[] = {"standby", "flap", "sleep", "track", "tag"};
 
 static const uint32_t RTC_MAGIC       = 0xF1A9BEEF;
 static const uint32_t CONNECT_MS      = 15000;   // cold-boot connect timeout before opening the portal
@@ -57,8 +58,8 @@ struct Cmd {
   char     text[64];
   IPAddress ip;
   uint16_t port;
-  bool     internal = false;   // posted by the vision task: target flap rate in hz (0 = stop)
-  float    hz = 0;
+  uint8_t  kind = 0;           // 0 = UDP command, 1 = yellow tracker rate, 2 = AprilTag action (from the camera tasks)
+  float    hz = 0;             // payload for kind 1 / 2
 };
 
 static Config   cfg;
@@ -196,24 +197,30 @@ static void enablePowerSave() {
 
 static String handle(String s);   // defined below
 
-// Tuning commands the video page may run (never sleep/reboot/portal).
-static String visionCmd(const String &c) {
-  static const char *ok[] = {"calibrate", "whitecal", "wb", "gains", "hue", "fmax", "fmin", "stoparea",
-                             "slowarea", "min", "exposure", "sat", "val", "save", "status"};
+// Tuning commands the camera pages may run (never sleep/reboot/portal).
+static String camCmd(const String &c) {
+  static const char *ok[] = {"calibrate", "whitecal", "wb", "gains", "hue", "fmax", "fmin", "stoparea", "slowarea",
+                             "min", "exposure", "sat", "val", "lock", "unlock", "tagsize", "calibtag", "tagmap",
+                             "tagturn", "taghold", "tagdecimate", "tagflip", "intrinsics", "save", "status"};
   for (const char *p : ok)
     if (c.startsWith(p)) return handle(c);
   return "n/a";
 }
 
-// Vision task -> main loop: the target flap rate changed (0 = stop the tail).
-static void visionTarget(float hz) {
+static bool camMode(State s) { return s == ST_TRACK || s == ST_TAG; }
+
+// Camera task -> main loop (kind 1: yellow tracker's target flap rate in Hz, 0 = stop;
+//                           kind 2: AprilTag action, see Tags::Action).
+static void postInternal(uint8_t kind, float v) {
   Cmd c;
   c.text[0] = 0;
   c.port = 0;
-  c.internal = true;
-  c.hz = hz;
+  c.kind = kind;
+  c.hz = v;
   xQueueSend(q, &c, 0);
 }
+static void visionTarget(float hz) { postInternal(1, hz); }
+static void tagAction(int act) { postInternal(2, act); }
 
 static void applyVisionHz(float hz) {
   if (state != ST_TRACK) return;
@@ -224,20 +231,32 @@ static void applyVisionHz(float hz) {
   if (Motor::running()) Motor::setTune(t); else Motor::flapStart(t);
 }
 
-// Track mode needs bandwidth and CPU: radio always on at full power, 240 MHz. Undone on exit.
-static bool enterTrack() {
+// AprilTag actions: stop / flap straight / turn left / turn right (turning = flapping with a bias).
+static void applyTagAction(int act) {
+  if (state != ST_TAG) return;
+  if (act == Tags::ACT_STOP) { Motor::flapStop(); return; }
+  Tune t = cfg.tune;
+  t.bias = act == Tags::ACT_LEFT ? -cfg.tag.turnBias : act == Tags::ACT_RIGHT ? cfg.tag.turnBias : 0;
+  tuneSanitize(t);
+  if (Motor::running()) Motor::setTune(t); else Motor::flapStart(t);
+}
+
+// Camera modes need bandwidth and CPU: radio always on at full power, 240 MHz. Undone on exit.
+static bool enterCam(State s) {
   setCpuFrequencyMhz(240);
   WiFi.setSleep(false);
   WiFi.setTxPower(WIFI_POWER_19_5dBm);
-  if (Vision::begin(cfg.vision, visionTarget, visionCmd)) return true;
+  bool ok = s == ST_TRACK ? Vision::begin(cfg.vision, visionTarget, camCmd)
+                          : Tags::begin(cfg.tag, tagAction, camCmd);
+  if (ok) return true;
   WiFi.setTxPower(WIFI_POWER_11dBm);
   applyWifiPs();
   setCpuFrequencyMhz(80);
   return false;
 }
 
-static void leaveTrack() {
-  Vision::end();
+static void leaveCam(State s) {
+  if (s == ST_TRACK) Vision::end(); else Tags::end();
   Motor::flapStop();
   WiFi.setTxPower(WIFI_POWER_11dBm);
   applyWifiPs();
@@ -247,15 +266,15 @@ static void leaveTrack() {
 static bool setState(State s) {
   if (s == state) return true;
   if (state == ST_FLAP) Motor::flapStop();
-  if (state == ST_TRACK) leaveTrack();
+  if (camMode(state)) leaveCam(state);
   if (s == ST_FLAP) Motor::flapStart(cfg.tune);
-  if (s == ST_TRACK && !enterTrack()) { state = ST_STANDBY; return false; }
+  if (camMode(s) && !enterCam(s)) { state = ST_STANDBY; return false; }
   state = s;
   return true;
 }
 
 [[noreturn]] static void goSleep() {
-  if (state == ST_TRACK) leaveTrack();
+  if (camMode(state)) leaveCam(state);
   Motor::flapStop();
   state = ST_SLEEP;
   rtc.state = ST_SLEEP;
@@ -288,6 +307,16 @@ static String statusLine() {
     char t[96];
     snprintf(t, sizeof t, " area=%.1f%% tail=%.1fHz fps=%.0f seen=%u", i.areaPct, i.hz, i.fps, i.status);
     s += t;
+  } else if (state == ST_TAG) {
+    Tags::Info i = Tags::info();
+    static const char *const act[] = {"stop", "flap", "left", "right"};
+    s += String(" action=") + act[i.action & 3] + " det=" + String(i.detectMs) + "ms tags=";
+    if (!i.n) s += "none";
+    for (int k = 0; k < i.n; k++) {
+      char t[96];
+      snprintf(t, sizeof t, "%sid%d@%.2fm(yaw%.0f)", k ? "," : "", i.tag[k].id, i.tag[k].dist, i.tag[k].yaw);
+      s += t;
+    }
   }
   return s;
 }
@@ -314,6 +343,44 @@ static String handle(String s) {
     if (!setState(ST_TRACK)) return "err camera/PSRAM init failed";
     return "ok track (video: http://" + WiFi.localIP().toString() + "/)";
   }
+  if (cmd == "6" || cmd == "tag") {
+    if (!setState(ST_TAG)) return "err camera/PSRAM init failed";
+    return "ok tag (video: http://" + WiFi.localIP().toString() + "/)";
+  }
+  if (cmd == "boot") {                                        // what a power-up starts; remember with `save`
+    cfg.bootState = arg.startsWith("tag") ? 2 : arg.startsWith("track") ? 1 : 0;
+    return String("ok boot into ") + (cfg.bootState == 2 ? "tag" : cfg.bootState == 1 ? "track" : "standby") + " (send save to keep)";
+  }
+  // --- AprilTag mode (Milestone 7) ---
+  if (cmd == "tagsize") {                                     // tagsize <cm>: edge of the black square
+    if (v <= 0) return "err usage: tagsize <cm>";
+    cfg.tag.size = v / 100.0f; tagSanitize(cfg.tag); Tags::setParams(cfg.tag);
+    return "ok tag size " + String(cfg.tag.size * 100, 2) + " cm";
+  }
+  if (cmd == "calibtag") {                                    // calibtag <cm>: tag straight on at this distance
+    if (v <= 0) return "err usage: calibtag <distance cm>";
+    char b[160];
+    bool ok = Tags::calibrateFocal(cfg.tag, v / 100.0f, b, sizeof b);
+    return ok ? String(b) : String("err ") + b;
+  }
+  if (cmd == "intrinsics") {                                  // intrinsics <fx> <fy> <cx> <cy>
+    float fx, fy, cx, cy;
+    if (sscanf(arg.c_str(), "%f %f %f %f", &fx, &fy, &cx, &cy) != 4) return "err usage: intrinsics <fx> <fy> <cx> <cy>";
+    cfg.tag.fx = fx; cfg.tag.fy = fy; cfg.tag.cx = cx; cfg.tag.cy = cy;
+    tagSanitize(cfg.tag); Tags::setParams(cfg.tag);
+    return "ok intrinsics";
+  }
+  if (cmd == "tagmap") {                                      // tagmap <flap> <right> <left> <stop>   (-1 = unused)
+    int f, r, l, s2;
+    if (sscanf(arg.c_str(), "%d %d %d %d", &f, &r, &l, &s2) != 4) return "err usage: tagmap <flap> <right> <left> <stop>";
+    cfg.tag.idFlap = f; cfg.tag.idRight = r; cfg.tag.idLeft = l; cfg.tag.idStop = s2;
+    Tags::setParams(cfg.tag);
+    return "ok tag IDs: flap " + String(f) + ", right " + String(r) + ", left " + String(l) + ", stop " + String(s2);
+  }
+  if (cmd == "tagturn")     { cfg.tag.turnBias = (int)v; tagSanitize(cfg.tag); Tags::setParams(cfg.tag); return "ok turn bias " + String(cfg.tag.turnBias); }
+  if (cmd == "taghold")     { cfg.tag.holdMs = (int)v; tagSanitize(cfg.tag); Tags::setParams(cfg.tag); return "ok hold " + String(cfg.tag.holdMs) + " ms"; }
+  if (cmd == "tagdecimate") { cfg.tag.decimate = v; tagSanitize(cfg.tag); Tags::setParams(cfg.tag); return "ok decimate " + String(cfg.tag.decimate, 1); }
+  if (cmd == "tagflip")     { cfg.tag.vflip = v != 0; Tags::setParams(cfg.tag); return String("ok vflip ") + (cfg.tag.vflip ? "on" : "off"); }
   // --- yellow tracking tuning (see README) ---
   if (cmd == "calibrate" || cmd == "whitecal") {
     char b[160];
@@ -322,7 +389,12 @@ static String handle(String s) {
     if (ok) Vision::setParams(cfg.vision);
     return ok ? String(b) : String("err ") + b;
   }
-  if (cmd == "wb" && arg.startsWith("auto")) { cfg.vision.wbManual = false; Vision::setParams(cfg.vision); return "ok white balance auto"; }
+  if (cmd == "wb" && arg.startsWith("auto")) { Vision::unlockWb(cfg.vision); return "ok white balance auto"; }
+  if (cmd == "lock" || cmd == "unlock") {                    // freeze / release white balance + exposure + gain
+    char b[160];
+    bool ok = cmd == "lock" ? Vision::lockNow(cfg.vision, b, sizeof b) : Vision::unlock(cfg.vision, b, sizeof b);
+    return ok ? String(b) : String("err ") + b;
+  }
   if (cmd == "gains") {                                       // gains <r> <g> <b>, 1.0 = neutral
     float r, g, b;
     if (sscanf(arg.c_str(), "%f %f %f", &r, &g, &b) != 3) return "err usage: gains <r> <g> <b>";
@@ -350,7 +422,8 @@ static String handle(String s) {
     if (cmd == "sat") cfg.vision.satMin = v;
     if (cmd == "val") cfg.vision.valMin = v;
     visionSanitize(cfg.vision);
-    Vision::setParams(cfg.vision);
+    if (cmd == "exposure") Vision::setExposure(cfg.vision);     // manual exposure + fixed gain at this value
+    else Vision::setParams(cfg.vision);
     char b[160];
     snprintf(b, sizeof b, "ok track fmax=%.1f fmin=%.1f min=%.1f%% slow=%.1f%% stop=%.0f%% exposure=%u hue=%.0f..%.0f sat>=%.2f val>=%.2f",
              cfg.vision.fmax, cfg.vision.fmin, cfg.vision.minPct, cfg.vision.slowPct, cfg.vision.stopPct,
@@ -391,7 +464,7 @@ static void reply(const Cmd &c, const String &r) {
 }
 
 static void openPortal() {
-  if (state == ST_TRACK) leaveTrack();
+  if (camMode(state)) leaveCam(state);
   Motor::flapStop();
   state = ST_STANDBY;
   if (udpUp) { udp.close(); udpUp = false; }
@@ -401,7 +474,8 @@ static void openPortal() {
 
 // Handle one received command and any follow-up actions (sleep/reboot/portal).
 static void process(const Cmd &c) {
-  if (c.internal) { applyVisionHz(c.hz); return; }
+  if (c.kind == 1) { applyVisionHz(c.hz); return; }
+  if (c.kind == 2) { applyTagAction((int)c.hz); return; }
   LOG("rx '%s'\n", c.text);
   String r = handle(c.text);
   reply(c, r);
@@ -488,9 +562,9 @@ void setup() {
   }
   startUdp();
   enablePowerSave();
-#if FLAPPER_AUTOSTART_TRACK
-  if (!timerWake && state == ST_STANDBY && !setState(ST_TRACK)) LOG("track autostart failed\n");
-#endif
+  // After a power-up (not a deep-sleep poll) start the saved mode: 0 standby, 1 yellow tracking, 2 AprilTag.
+  if (!timerWake && state == ST_STANDBY && cfg.bootState &&
+      !setState(cfg.bootState == 2 ? ST_TAG : ST_TRACK)) LOG("boot mode failed to start\n");
   LOG("%s\n", statusLine().c_str());
 }
 
