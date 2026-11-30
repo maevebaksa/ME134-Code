@@ -197,6 +197,8 @@ td,th{padding:4px 6px;text-align:right}th:first-child,td:first-child{text-align:
 button{font:inherit;padding:10px 12px;margin:4px 4px 4px 0;border:0;border-radius:12px;background:#2b6fb5;color:#fff}
 input[type=text]{font:inherit;padding:9px;border-radius:10px;border:1px solid #3a4652;background:#0f1418;color:#e6edf3;width:60%}
 .g{background:#3a4652}</style></head><body>
+<div class=card><b>Control mode</b><br>
+<button class=g onclick="m('udp')">UDP sender (camera off)</button><button class=g onclick="m('yellow')">Yellow square</button><button>AprilTag</button></div>
 <div class=vid><img id=v alt="video"><canvas id=cv></canvas></div>
 <div class=card><div class=big id=st>...</div><small id=info></small>
 <table id=tb><tr><th>ID<th>dist m<th>x m<th>y m<th>z m<th>yaw<th>pitch<th>roll</table></div>
@@ -211,6 +213,7 @@ Tag size and distance calibration make the metres accurate.</small><br>
 const $=id=>document.getElementById(id),v=$('v'),cv=$('cv'),cx=cv.getContext('2d');
 v.src='http://'+location.hostname+':81/stream';
 v.onerror=()=>setTimeout(()=>v.src='http://'+location.hostname+':81/stream?'+Date.now(),1000);
+function m(x){if(x=='udp'&&!confirm('Switch to UDP mode? The camera and this page turn off.'))return;c(x);if(x!='udp')setTimeout(()=>location.reload(),4000)}
 async function c(x){if(!x)return;try{$('out').textContent=await (await fetch('/cmd?c='+encodeURIComponent(x))).text()}catch(e){$('out').textContent='failed'}}
 const ACT=['STOP','FLAP','TURN LEFT','TURN RIGHT'];
 function draw(s){cv.width=v.clientWidth;cv.height=v.clientHeight;const k=cv.width/640;cx.clearRect(0,0,cv.width,cv.height);

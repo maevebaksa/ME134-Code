@@ -82,6 +82,9 @@ class RobotViewModel(app: Application) : AndroidViewModel(app) {
             busy = false
             handleReply(r)
             when {
+                r?.startsWith("ok yellow") == true || r?.startsWith("ok track") == true -> setState("track")
+                r?.startsWith("ok tag") == true -> setState("tag")
+                r?.startsWith("ok UDP") == true -> setState("standby")
                 r?.startsWith("ok flap") == true -> setState("flap")
                 r?.startsWith("ok standby") == true || r?.startsWith("ok awake") == true -> setState("standby")
                 r?.startsWith("ok sleep") == true -> setState("sleep")

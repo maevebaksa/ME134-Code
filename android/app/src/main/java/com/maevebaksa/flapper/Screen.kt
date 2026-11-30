@@ -1,5 +1,8 @@
 package com.maevebaksa.flapper
 
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -74,6 +77,7 @@ fun FlapperScreen(vm: RobotViewModel) {
         ) {
             Header(vm)
             ConnectionCard(vm)
+            ModeCard(vm)
             StateCard(vm)
             SteeringCard(vm)
             TuningCard(vm)
@@ -150,6 +154,36 @@ private fun ConnectionCard(vm: RobotViewModel) {
 private fun uptime(ms: String?): String {
     val s = (ms?.toLongOrNull() ?: return "-") / 1000
     return if (s < 60) "${s}s" else if (s < 3600) "${s / 60}m ${s % 60}s" else "${s / 3600}h ${(s % 3600) / 60}m"
+}
+
+// ------------------------------------------------------------------ control mode
+
+@Composable
+private fun ModeCard(vm: RobotViewModel) {
+    val st = vm.robotState
+    val camera = st == "track" || st == "tag"
+    val ctx = LocalContext.current
+    SectionCard("Control mode") {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            FilterChip(selected = !camera, onClick = { vm.sendState("udp") }, label = { Text("UDP") }, modifier = Modifier.weight(1f))
+            FilterChip(selected = st == "track", onClick = { vm.sendState("yellow") }, label = { Text("Yellow") }, modifier = Modifier.weight(1f))
+            FilterChip(selected = st == "tag", onClick = { vm.sendState("tag") }, label = { Text("AprilTag") }, modifier = Modifier.weight(1f))
+        }
+        Text(
+            when (st) {
+                "track" -> "Following the yellow square: the bigger it gets, the slower the tail; it stops when the square fills the view."
+                "tag" -> "Reading AprilTags: ID 1 flap, 2 right, 3 left, 4 stop."
+                else -> "Manual control from this app. Camera is off for lowest power."
+            },
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        if (camera && vm.ip.isNotBlank()) {
+            Button(
+                onClick = { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("http://${vm.ip}/"))) },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("Open live video") }
+        }
+    }
 }
 
 // ------------------------------------------------------------------ states

@@ -217,6 +217,8 @@ img{width:100%;max-width:640px;background:#000;border-radius:12px;margin-top:12p
 .fill{height:100%;background:#ffd400;width:0}.mark{position:absolute;top:0;bottom:0;width:2px;background:#ff5252}
 small{color:#9aa7b3}button{font:inherit;padding:10px 12px;margin:4px 4px 4px 0;border:0;border-radius:12px;background:#2b6fb5;color:#fff}
 .g{background:#3a4652}label{display:block;margin-top:10px}input[type=range]{width:100%}</style></head><body>
+<div class=card><b>Control mode</b><br>
+<button class=g onclick="m('udp')">UDP sender (camera off)</button><button>Yellow square</button><button class=g onclick="m('tag')">AprilTag</button></div>
 <img id=v alt="video"><div class=card><div class=big id=st>...</div>
 <div class=bar><div class=fill id=f></div><div class=mark id=m></div></div>
 <small id=info></small></div>
@@ -238,6 +240,7 @@ square's colour stays put. Put the yellow square in the centre, then:</small><br
 const v=document.getElementById('v');v.src='http://'+location.hostname+':81/stream';
 v.onerror=()=>setTimeout(()=>v.src='http://'+location.hostname+':81/stream?'+Date.now(),1000);
 const $=id=>document.getElementById(id);let busy=0;
+function m(x){if(x=='udp'&&!confirm('Switch to UDP mode? The camera and this page turn off.'))return;c(x);if(x!='udp')setTimeout(()=>location.reload(),4000)}
 async function c(x){try{$('out').textContent=await (await fetch('/cmd?c='+encodeURIComponent(x))).text()}catch(e){$('out').textContent='failed'}busy=Date.now()+2500}
 async function tick(){try{const s=await (await fetch('/status')).json();
  if(Date.now()>busy){$('slow').value=s.slow;$('stop').value=s.stop;$('exp').value=s.exp}

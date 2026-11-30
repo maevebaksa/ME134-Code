@@ -197,8 +197,17 @@ static void enablePowerSave() {
 
 static String handle(String s);   // defined below
 
-// Tuning commands the camera pages may run (never sleep/reboot/portal).
+static void postInternal(uint8_t kind, float v);
+
+// Tuning commands the camera pages may run (never sleep/reboot/portal). Switching control mode tears down the
+// web server this very request is running on, so it is handed to the main loop instead of run here.
 static String camCmd(const String &c) {
+  String w = c;
+  w.trim();
+  w.toLowerCase();
+  if (w == "udp" || w == "manual") { postInternal(3, 0); return "switching to UDP mode (camera off); this page stops working"; }
+  if (w == "yellow" || w == "track") { postInternal(3, 1); return "switching to yellow tracking; reloading..."; }
+  if (w == "tag") { postInternal(3, 2); return "switching to AprilTag; reloading..."; }
   static const char *ok[] = {"calibrate", "whitecal", "wb", "gains", "hue", "fmax", "fmin", "stoparea", "slowarea",
                              "min", "exposure", "sat", "val", "lock", "unlock", "tagsize", "calibtag", "tagmap",
                              "tagturn", "taghold", "tagdecimate", "tagflip", "intrinsics", "save", "status"};
@@ -209,8 +218,9 @@ static String camCmd(const String &c) {
 
 static bool camMode(State s) { return s == ST_TRACK || s == ST_TAG; }
 
-// Camera task -> main loop (kind 1: yellow tracker's target flap rate in Hz, 0 = stop;
-//                           kind 2: AprilTag action, see Tags::Action).
+// Camera task / web page -> main loop (kind 1: yellow tracker's target flap rate in Hz, 0 = stop;
+//                                      kind 2: AprilTag action, see Tags::Action;
+//                                      kind 3: switch control mode, 0 UDP / 1 yellow / 2 AprilTag).
 static void postInternal(uint8_t kind, float v) {
   Cmd c;
   c.text[0] = 0;
@@ -302,6 +312,7 @@ static String statusLine() {
            WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0,
            WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "-");
   String s(b);
+  s += String(" control=") + (state == ST_TRACK ? "yellow" : state == ST_TAG ? "tag" : "udp");
   if (state == ST_TRACK) {
     Vision::Info i = Vision::info();
     char t[96];
@@ -339,17 +350,22 @@ static String handle(String s) {
   if (cmd == "1" || cmd == "flap")                          { setState(ST_FLAP);    return "ok flap"; }
   if (cmd == "2" || cmd == "standby" || cmd == "stop")      { setState(ST_STANDBY); return "ok standby"; }
   if (cmd == "4" || cmd == "wake")                          { setState(ST_STANDBY); return "ok awake (standby)"; }
-  if (cmd == "5" || cmd == "track") {
+  // Three control modes, switch between them at will:
+  //   udp    - manual: flap / standby / sleep / wake over UDP, camera OFF, lowest power
+  //   yellow - camera follows a yellow square (tail speed from its size)   (also `track`, `5`)
+  //   tag    - camera reads AprilTags (action from the tag ID)             (also `6`)
+  if (cmd == "udp" || cmd == "manual") { setState(ST_STANDBY); return "ok UDP mode (camera off, standby)"; }
+  if (cmd == "5" || cmd == "track" || cmd == "yellow") {
     if (!setState(ST_TRACK)) return "err camera/PSRAM init failed";
-    return "ok track (video: http://" + WiFi.localIP().toString() + "/)";
+    return "ok yellow mode (video: http://" + WiFi.localIP().toString() + "/)";
   }
   if (cmd == "6" || cmd == "tag") {
     if (!setState(ST_TAG)) return "err camera/PSRAM init failed";
-    return "ok tag (video: http://" + WiFi.localIP().toString() + "/)";
+    return "ok tag mode (video: http://" + WiFi.localIP().toString() + "/)";
   }
-  if (cmd == "boot") {                                        // what a power-up starts; remember with `save`
-    cfg.bootState = arg.startsWith("tag") ? 2 : arg.startsWith("track") ? 1 : 0;
-    return String("ok boot into ") + (cfg.bootState == 2 ? "tag" : cfg.bootState == 1 ? "track" : "standby") + " (send save to keep)";
+  if (cmd == "boot") {                                        // mode a power-up starts in; remember with `save`
+    cfg.bootState = arg.startsWith("tag") ? 2 : (arg.startsWith("track") || arg.startsWith("yellow")) ? 1 : 0;
+    return String("ok boot into ") + (cfg.bootState == 2 ? "tag" : cfg.bootState == 1 ? "yellow" : "UDP") + " mode (send save to keep)";
   }
   // --- AprilTag mode (Milestone 7) ---
   if (cmd == "tagsize") {                                     // tagsize <cm>: edge of the black square
@@ -476,6 +492,7 @@ static void openPortal() {
 static void process(const Cmd &c) {
   if (c.kind == 1) { applyVisionHz(c.hz); return; }
   if (c.kind == 2) { applyTagAction((int)c.hz); return; }
+  if (c.kind == 3) { setState(c.hz == 2 ? ST_TAG : c.hz == 1 ? ST_TRACK : ST_STANDBY); return; }
   LOG("rx '%s'\n", c.text);
   String r = handle(c.text);
   reply(c, r);

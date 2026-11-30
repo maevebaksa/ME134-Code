@@ -83,6 +83,19 @@ One stroke is IN1 ("left" stroke), the other IN2 ("right" stroke). In `time` mod
 - Deep-sleep polling with cached BSSID/channel and static IP for ~sub-second reconnects
 - Web server and AP exist only while the portal is open
 
+## Control modes: UDP / yellow square / AprilTag
+
+Switch at will with a UDP command, the buttons on the video pages, or the **Control mode** card in the Android app:
+
+| Mode | Command | Camera | What drives the tail |
+|---|---|---|---|
+| UDP sender | `udp` | **off** (lowest power) | you: `flap`, `standby`, `sleep`, `wake`, bias, strength, freq |
+| Yellow square | `yellow` (or `track`, `5`) | on, locked | size of the yellow square |
+| AprilTag | `tag` (`6`) | on | ID of the tag in view |
+
+Any manual command (`flap`, `standby`, `sleep`, ...) also leaves a camera mode and switches the camera off.
+`status` reports `control=udp|yellow|tag`. `boot udp|yellow|tag` then `save` picks the mode a power-up starts in.
+
 ## Milestone 6/7: camera modes (XIAO ESP32S3 Sense, OV3660)
 
 Both modes serve live video over Wi-Fi: `http://<robot-ip>/` (page with status + controls), `http://<robot-ip>:81/stream`
