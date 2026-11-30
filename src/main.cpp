@@ -313,6 +313,8 @@ static String statusLine() {
            WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "-");
   String s(b);
   s += String(" control=") + (state == ST_TRACK ? "yellow" : state == ST_TAG ? "tag" : "udp");
+  s += " heap=" + String(ESP.getFreeHeap() / 1024) + "k/" + String(ESP.getMaxAllocHeap() / 1024) + "k psram=" +
+       String(ESP.getFreePsram() / 1024) + "k";
   if (state == ST_TRACK) {
     Vision::Info i = Vision::info();
     char t[96];

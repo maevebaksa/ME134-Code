@@ -2,6 +2,7 @@
 #include "camserver.h"
 #include <Arduino.h>
 #include <esp_camera.h>
+#include <esp_heap_caps.h>
 #include <img_converters.h>
 #include <math.h>
 
@@ -33,6 +34,7 @@ volatile bool capDone = true, detDone = true;
 TaskHandle_t detTask = nullptr;
 
 uint8_t *small = nullptr;                   // half-resolution copy that is JPEG-encoded for the stream
+uint8_t *rgb = nullptr;                     // the same as grey RGB888 (the encoder's grayscale mode turns out green)
 uint8_t *work = nullptr;                    // copy of the newest frame handed to the detector
 volatile bool workBusy = false;
 
@@ -175,14 +177,30 @@ void captureTask(void *) {
     if (CamServer::viewers() > 0 && small && fb->width == W) {   // only encode video if someone is watching
       // The software JPEG encoder is slow, so stream a 2x2-averaged half-resolution (320x240) copy, about 4x faster.
       // (Detection still uses the full 640x480; the page draws tag outlines from the full-size coordinates.)
+      uint32_t hist[256] = {0};
       for (int y = 0; y < H / 2; y++) {
         const uint8_t *r0 = fb->buf + (size_t)(2 * y) * W, *r1 = r0 + W;
         uint8_t *o = small + (size_t)y * (W / 2);
-        for (int x = 0; x < W / 2; x++) o[x] = (r0[2 * x] + r0[2 * x + 1] + r1[2 * x] + r1[2 * x + 1]) >> 2;
+        for (int x = 0; x < W / 2; x++) { o[x] = (r0[2 * x] + r0[2 * x + 1] + r1[2 * x] + r1[2 * x + 1]) >> 2; hist[o[x]]++; }
       }
+      // Display-only contrast stretch (1st..99th percentile -> 0..255) so a dim, hazy scene is readable.
+      const uint32_t total = (W / 2) * (H / 2);
+      uint32_t acc = 0; int lo = 0, hi = 255;
+      for (int v = 0; v < 256; v++) { acc += hist[v]; if (acc * 100 >= total) { lo = v; break; } }
+      acc = 0;
+      for (int v = 255; v >= 0; v--) { acc += hist[v]; if (acc * 100 >= total) { hi = v; break; } }
+      if (hi < lo + 24) hi = lo + 24;                      // don't blow up pure noise
+      uint8_t lut[256];
+      for (int v = 0; v < 256; v++) lut[v] = constrain((v - lo) * 255 / (hi - lo), 0, 255);
+      // Encode as RGB (grey in all three channels). The grayscale mode of the encoder leaves the colour channels
+      // empty, which shows up as a green picture.
+      uint8_t *p = rgb;
+      for (uint32_t i = 0; i < total; i++) { uint8_t g = lut[small[i]]; *p++ = g; *p++ = g; *p++ = g; }
+
       uint8_t *jpg = nullptr;
       size_t jl = 0;
-      if (fmt2jpg(small, (size_t)(W / 2) * (H / 2), W / 2, H / 2, PIXFORMAT_GRAYSCALE, 60, &jpg, &jl) && jl) CamServer::publish(jpg, jl);
+      if (fmt2jpg(rgb, total * 3, W / 2, H / 2, PIXFORMAT_RGB888, 65, &jpg, &jl) && jl) CamServer::publish(jpg, jl);
+      else LOG("tags: jpeg encode failed (heap %u, largest block %u)\n", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
       if (jpg) free(jpg);
     }
     esp_camera_fb_return(fb);
@@ -284,6 +302,10 @@ bool Tags::begin(const TagCfg &cfg, ActionCb cb, CamServer::CmdFn cmd) {
 
   if (!psramFound()) { LOG("tags: no PSRAM (enable OPI PSRAM)\n"); return false; }
 
+  // The detector makes thousands of small allocations. By default anything under 4 KB goes to the scarce internal
+  // RAM, which starved the video stream (14 KB left with a viewer connected). Send nearly everything to PSRAM.
+  heap_caps_malloc_extmem_enable(256);
+
   camera_config_t c = {};
   c.ledc_channel = LEDC_CHANNEL_7;
   c.ledc_timer = LEDC_TIMER_3;
@@ -305,10 +327,12 @@ bool Tags::begin(const TagCfg &cfg, ActionCb cb, CamServer::CmdFn cmd) {
 
   work = (uint8_t *)ps_malloc((size_t)W * H);
   small = (uint8_t *)ps_malloc((size_t)(W / 2) * (H / 2));
+  rgb = (uint8_t *)ps_malloc((size_t)(W / 2) * (H / 2) * 3);
   resMtx = xSemaphoreCreateMutex();
-  if (!work || !small || !resMtx || !CamServer::start(PAGE, statusJson, cmd)) {
+  if (!work || !small || !rgb || !resMtx || !CamServer::start(PAGE, statusJson, cmd)) {
     free(work); work = nullptr;
     free(small); small = nullptr;
+    free(rgb); rgb = nullptr;
     if (resMtx) { vSemaphoreDelete(resMtx); resMtx = nullptr; }
     esp_camera_deinit();
     return false;
@@ -334,6 +358,7 @@ void Tags::end() {
   esp_camera_deinit();
   free(work); work = nullptr;
   free(small); small = nullptr;
+  free(rgb); rgb = nullptr;
   if (resMtx) { vSemaphoreDelete(resMtx); resMtx = nullptr; }
   LOG("tags: stopped\n");
 }

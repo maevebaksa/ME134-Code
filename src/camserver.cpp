@@ -1,6 +1,12 @@
 #include "camserver.h"
 #include <esp_http_server.h>
 
+#if FLAPPER_LOG
+#define LOG(...) Serial.printf(__VA_ARGS__)
+#else
+#define LOG(...)
+#endif
+
 namespace {
 
 const size_t JPG_MAX = 131072;              // largest JPEG we keep / stream
@@ -96,6 +102,7 @@ void streamTask(void *p) {
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
   uint8_t *buf = (uint8_t *)ps_malloc(JPG_MAX);
   esp_err_t res = buf ? ESP_OK : ESP_FAIL;
+  if (!buf) LOG("stream: no PSRAM for the frame buffer\n");
 
   nViewers++;
   uint32_t last = 0;
@@ -134,13 +141,18 @@ esp_err_t streamH(httpd_req_t *req) {
 
   httpd_req_t *copy = nullptr;
   StreamArg *a = (StreamArg *)malloc(sizeof(StreamArg));
-  if (!a || httpd_req_async_handler_begin(req, &copy) != ESP_OK) { free(a); return ESP_FAIL; }
+  if (!a || httpd_req_async_handler_begin(req, &copy) != ESP_OK) {
+    LOG("stream: cannot start (heap %u, largest block %u)\n", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+    free(a);
+    return ESP_FAIL;
+  }
   a->req = copy;
   a->slot = slot;
   slots[slot].used = true;
   slots[slot].kill = false;
   slots[slot].started = millis();
   if (xTaskCreate(streamTask, "stream", 6144, a, 3, nullptr) != pdPASS) {
+    LOG("stream: task create failed (heap %u, largest block %u)\n", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
     slots[slot].used = false;
     free(a);
     httpd_req_async_handler_complete(copy);
