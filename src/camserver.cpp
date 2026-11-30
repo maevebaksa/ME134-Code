@@ -77,16 +77,29 @@ esp_err_t redirectH(httpd_req_t *req) {
   return httpd_resp_send(req, nullptr, 0);
 }
 
-esp_err_t streamH(httpd_req_t *req) {
+// Each stream runs in its own task (the HTTP server hands the request over with the async API), so one open
+// stream - a forgotten tab, a phone that went to sleep - can never block the next viewer. Up to MAX_STREAMS
+// at once; when a new viewer arrives and all slots are taken, the oldest one is dropped.
+const int MAX_STREAMS = 4;
+struct StreamSlot { volatile bool used = false; volatile bool kill = false; uint32_t started = 0; };
+StreamSlot slots[MAX_STREAMS];
+
+struct StreamArg { httpd_req_t *req; int slot; };
+
+void streamTask(void *p) {
+  StreamArg a = *(StreamArg *)p;
+  free(p);
+  httpd_req_t *req = a.req;
+  StreamSlot &sl = slots[a.slot];
+
   httpd_resp_set_type(req, "multipart/x-mixed-replace;boundary=frame");
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
   uint8_t *buf = (uint8_t *)ps_malloc(JPG_MAX);
-  if (!buf) return ESP_FAIL;
+  esp_err_t res = buf ? ESP_OK : ESP_FAIL;
 
   nViewers++;
   uint32_t last = 0;
-  esp_err_t res = ESP_OK;
-  while (up && res == ESP_OK) {
+  while (up && !sl.kill && res == ESP_OK) {
     size_t len = 0;
     if (xSemaphoreTake(mtx, pdMS_TO_TICKS(100))) {
       if (seq != last && jpgLen) { len = jpgLen; memcpy(buf, jpg, len); last = seq; }
@@ -100,7 +113,40 @@ esp_err_t streamH(httpd_req_t *req) {
   }
   nViewers--;
   free(buf);
-  return res;
+  httpd_resp_send_chunk(req, nullptr, 0);
+  httpd_req_async_handler_complete(req);
+  sl.used = false;
+  vTaskDelete(nullptr);
+}
+
+esp_err_t streamH(httpd_req_t *req) {
+  int slot = -1, oldest = 0;
+  for (int i = 0; i < MAX_STREAMS; i++) {
+    if (!slots[i].used) { slot = i; break; }
+    if (slots[i].started < slots[oldest].started) oldest = i;
+  }
+  if (slot < 0) {                                       // all taken: drop the oldest, tell this client to retry
+    slots[oldest].kill = true;
+    httpd_resp_set_status(req, "503 Service Unavailable");
+    httpd_resp_set_hdr(req, "Retry-After", "1");
+    return httpd_resp_send(req, "busy, retry", HTTPD_RESP_USE_STRLEN);
+  }
+
+  httpd_req_t *copy = nullptr;
+  StreamArg *a = (StreamArg *)malloc(sizeof(StreamArg));
+  if (!a || httpd_req_async_handler_begin(req, &copy) != ESP_OK) { free(a); return ESP_FAIL; }
+  a->req = copy;
+  a->slot = slot;
+  slots[slot].used = true;
+  slots[slot].kill = false;
+  slots[slot].started = millis();
+  if (xTaskCreate(streamTask, "stream", 6144, a, 3, nullptr) != pdPASS) {
+    slots[slot].used = false;
+    free(a);
+    httpd_req_async_handler_complete(copy);
+    return ESP_FAIL;
+  }
+  return ESP_OK;                                        // the server thread is free again immediately
 }
 
 void reg(httpd_handle_t h, const char *uri, esp_err_t (*fn)(httpd_req_t *)) {
@@ -124,6 +170,7 @@ bool CamServer::start(const char *page, StatusFn status, CmdFn cmd) {
   jpgLen = 0;
   seq = 0;
   nViewers = 0;
+  for (int i = 0; i < MAX_STREAMS; i++) { slots[i].used = false; slots[i].kill = false; }
   up = true;
 
   httpd_config_t c = HTTPD_DEFAULT_CONFIG();
@@ -138,8 +185,11 @@ bool CamServer::start(const char *page, StatusFn status, CmdFn cmd) {
     reg(ctl, "/cmd", cmdH);
     reg(ctl, "/stream", redirectH);
   }
-  c.server_port = 81;                         // the stream holds its connection, so it gets its own server
+  c.server_port = 81;                         // streams get their own server so they never delay the page / controls
   c.ctrl_port = 32769;
+  c.max_open_sockets = 7;
+  c.lru_purge_enable = true;                  // if sockets run out, drop the least recently used (a dead viewer)
+  c.send_wait_timeout = 3;                    // a stalled viewer is cut off after 3 s instead of 5
   if (httpd_start(&strm, &c) == ESP_OK) reg(strm, "/stream", streamH);
   return true;
 }
@@ -147,7 +197,12 @@ bool CamServer::start(const char *page, StatusFn status, CmdFn cmd) {
 void CamServer::stop() {
   if (!up) return;
   up = false;
-  vTaskDelay(pdMS_TO_TICKS(250));             // let stream handlers notice and return
+  for (int i = 0; i < 50; i++) {              // wait for every stream task to finish
+    bool any = false;
+    for (int k = 0; k < MAX_STREAMS; k++) any |= slots[k].used;
+    if (!any) break;
+    vTaskDelay(pdMS_TO_TICKS(40));
+  }
   if (strm) { httpd_stop(strm); strm = nullptr; }
   if (ctl) { httpd_stop(ctl); ctl = nullptr; }
   free(jpg); jpg = nullptr;

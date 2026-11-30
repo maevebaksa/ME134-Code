@@ -219,7 +219,7 @@ small{color:#9aa7b3}button{font:inherit;padding:10px 12px;margin:4px 4px 4px 0;b
 .g{background:#3a4652}label{display:block;margin-top:10px}input[type=range]{width:100%}</style></head><body>
 <div class=card><b>Control mode</b><br>
 <button class=g onclick="m('udp')">UDP sender (camera off)</button><button>Yellow square</button><button class=g onclick="m('tag')">AprilTag</button></div>
-<img id=v alt="video"><div class=card><div class=big id=st>...</div>
+<img id=v alt="video"><div><button class=g onclick="reconnect()">Reconnect video</button></div><div class=card><div class=big id=st>...</div>
 <div class=bar><div class=fill id=f></div><div class=mark id=m></div></div>
 <small id=info></small></div>
 <div class=card><b>Tune</b><br><small>The camera locks its white balance, exposure and gain about 1.5 s after start so the
@@ -240,7 +240,12 @@ square's colour stays put. Put the yellow square in the centre, then:</small><br
 const v=document.getElementById('v');v.src='http://'+location.hostname+':81/stream';
 v.onerror=()=>setTimeout(()=>v.src='http://'+location.hostname+':81/stream?'+Date.now(),1000);
 const $=id=>document.getElementById(id);let busy=0;
-function m(x){if(x=='udp'&&!confirm('Switch to UDP mode? The camera and this page turn off.'))return;c(x);if(x!='udp')setTimeout(()=>location.reload(),4000)}
+function m(x){if(x=='udp'&&!confirm('Switch to UDP mode? The camera and this page turn off.'))return;c(x);if(x!='udp')waitReload(x=='tag'?'tags':'slow')}
+async function waitReload(key){$('out').textContent='switching... this page reloads when the robot is ready';
+ await new Promise(r=>setTimeout(r,1500));
+ for(let i=0;i<40;i++){try{const t=await (await fetch('/status',{cache:'no-store'})).text();if(t.includes('"'+key+'"')){location.reload();return}}catch(e){}
+  await new Promise(r=>setTimeout(r,700))}$('out').textContent='robot did not come back - check it is powered and on Wi-Fi'}
+function reconnect(){v.src='http://'+location.hostname+':81/stream?'+Date.now()}
 async function c(x){try{$('out').textContent=await (await fetch('/cmd?c='+encodeURIComponent(x))).text()}catch(e){$('out').textContent='failed'}busy=Date.now()+2500}
 async function tick(){try{const s=await (await fetch('/status')).json();
  if(Date.now()>busy){$('slow').value=s.slow;$('stop').value=s.stop;$('exp').value=s.exp}

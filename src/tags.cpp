@@ -200,6 +200,7 @@ input[type=text]{font:inherit;padding:9px;border-radius:10px;border:1px solid #3
 <div class=card><b>Control mode</b><br>
 <button class=g onclick="m('udp')">UDP sender (camera off)</button><button class=g onclick="m('yellow')">Yellow square</button><button>AprilTag</button></div>
 <div class=vid><img id=v alt="video"><canvas id=cv></canvas></div>
+<div><button class=g onclick="reconnect()">Reconnect video</button></div>
 <div class=card><div class=big id=st>...</div><small id=info></small>
 <table id=tb><tr><th>ID<th>dist m<th>x m<th>y m<th>z m<th>yaw<th>pitch<th>roll</table></div>
 <div class=card><b>Tune</b><br><small>Tag IDs: 1 flap, 2 right, 3 left, 4 stop (change with <code>tagmap 1 2 3 4</code>).
@@ -213,7 +214,12 @@ Tag size and distance calibration make the metres accurate.</small><br>
 const $=id=>document.getElementById(id),v=$('v'),cv=$('cv'),cx=cv.getContext('2d');
 v.src='http://'+location.hostname+':81/stream';
 v.onerror=()=>setTimeout(()=>v.src='http://'+location.hostname+':81/stream?'+Date.now(),1000);
-function m(x){if(x=='udp'&&!confirm('Switch to UDP mode? The camera and this page turn off.'))return;c(x);if(x!='udp')setTimeout(()=>location.reload(),4000)}
+function m(x){if(x=='udp'&&!confirm('Switch to UDP mode? The camera and this page turn off.'))return;c(x);if(x!='udp')waitReload(x=='tag'?'tags':'slow')}
+async function waitReload(key){$('out').textContent='switching... this page reloads when the robot is ready';
+ await new Promise(r=>setTimeout(r,1500));
+ for(let i=0;i<40;i++){try{const t=await (await fetch('/status',{cache:'no-store'})).text();if(t.includes('"'+key+'"')){location.reload();return}}catch(e){}
+  await new Promise(r=>setTimeout(r,700))}$('out').textContent='robot did not come back - check it is powered and on Wi-Fi'}
+function reconnect(){v.src='http://'+location.hostname+':81/stream?'+Date.now()}
 async function c(x){if(!x)return;try{$('out').textContent=await (await fetch('/cmd?c='+encodeURIComponent(x))).text()}catch(e){$('out').textContent='failed'}}
 const ACT=['STOP','FLAP','TURN LEFT','TURN RIGHT'];
 function draw(s){cv.width=v.clientWidth;cv.height=v.clientHeight;const k=cv.width/640;cx.clearRect(0,0,cv.width,cv.height);
