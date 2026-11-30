@@ -32,6 +32,7 @@ volatile bool running = false;
 volatile bool capDone = true, detDone = true;
 TaskHandle_t detTask = nullptr;
 
+uint8_t *small = nullptr;                   // half-resolution copy that is JPEG-encoded for the stream
 uint8_t *work = nullptr;                    // copy of the newest frame handed to the detector
 volatile bool workBusy = false;
 
@@ -152,9 +153,9 @@ void detectorTask(void *) {
     workBusy = false;
   }
 
+  while (!capDone) vTaskDelay(pdMS_TO_TICKS(5));      // the capture task may still notify us; outlive it
   apriltag_detector_destroy(td);
   tag36h11_destroy(tf);
-  detTask = nullptr;
   detDone = true;
   vTaskDelete(nullptr);
 }
@@ -166,15 +167,22 @@ void captureTask(void *) {
     camera_fb_t *fb = esp_camera_fb_get();
     if (!fb) { vTaskDelay(pdMS_TO_TICKS(20)); continue; }
 
-    if (!workBusy && fb->len == (size_t)W * H) {          // hand the detector a copy when it is free
+    if (running && !workBusy && fb->len == (size_t)W * H) {   // hand the detector a copy when it is free
       memcpy(work, fb->buf, fb->len);
       workBusy = true;
-      xTaskNotifyGive(detTask);
+      xTaskNotifyGive(detTask);                                // detTask stays valid until end() has seen us exit
     }
-    if (CamServer::viewers() > 0) {                       // only encode video if someone is watching
+    if (CamServer::viewers() > 0 && small && fb->width == W) {   // only encode video if someone is watching
+      // The software JPEG encoder is slow, so stream a 2x2-averaged half-resolution (320x240) copy, about 4x faster.
+      // (Detection still uses the full 640x480; the page draws tag outlines from the full-size coordinates.)
+      for (int y = 0; y < H / 2; y++) {
+        const uint8_t *r0 = fb->buf + (size_t)(2 * y) * W, *r1 = r0 + W;
+        uint8_t *o = small + (size_t)y * (W / 2);
+        for (int x = 0; x < W / 2; x++) o[x] = (r0[2 * x] + r0[2 * x + 1] + r1[2 * x] + r1[2 * x + 1]) >> 2;
+      }
       uint8_t *jpg = nullptr;
       size_t jl = 0;
-      if (fmt2jpg(fb->buf, fb->len, fb->width, fb->height, PIXFORMAT_GRAYSCALE, 60, &jpg, &jl) && jl) CamServer::publish(jpg, jl);
+      if (fmt2jpg(small, (size_t)(W / 2) * (H / 2), W / 2, H / 2, PIXFORMAT_GRAYSCALE, 60, &jpg, &jl) && jl) CamServer::publish(jpg, jl);
       if (jpg) free(jpg);
     }
     esp_camera_fb_return(fb);
@@ -296,9 +304,11 @@ bool Tags::begin(const TagCfg &cfg, ActionCb cb, CamServer::CmdFn cmd) {
   applySensor(esp_camera_sensor_get(), C);
 
   work = (uint8_t *)ps_malloc((size_t)W * H);
+  small = (uint8_t *)ps_malloc((size_t)(W / 2) * (H / 2));
   resMtx = xSemaphoreCreateMutex();
-  if (!work || !resMtx || !CamServer::start(PAGE, statusJson, cmd)) {
+  if (!work || !small || !resMtx || !CamServer::start(PAGE, statusJson, cmd)) {
     free(work); work = nullptr;
+    free(small); small = nullptr;
     if (resMtx) { vSemaphoreDelete(resMtx); resMtx = nullptr; }
     esp_camera_deinit();
     return false;
@@ -316,11 +326,14 @@ bool Tags::begin(const TagCfg &cfg, ActionCb cb, CamServer::CmdFn cmd) {
 void Tags::end() {
   if (!running) return;
   running = false;
-  if (detTask) xTaskNotifyGive(detTask);
+  // The capture task notifies the detector task, so wait for the capture task to be gone first; the detector
+  // notices `running == false` on its own within 200 ms.
   for (int i = 0; i < 150 && !(capDone && detDone); i++) vTaskDelay(pdMS_TO_TICKS(20));
+  detTask = nullptr;
   CamServer::stop();
   esp_camera_deinit();
   free(work); work = nullptr;
+  free(small); small = nullptr;
   if (resMtx) { vSemaphoreDelete(resMtx); resMtx = nullptr; }
   LOG("tags: stopped\n");
 }
