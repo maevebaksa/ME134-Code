@@ -1,5 +1,6 @@
 #include "vision.h"
 #include "camserver.h"
+#include "squarefind.h"
 #include <Arduino.h>
 #include <esp_camera.h>
 #include <img_converters.h>
@@ -13,13 +14,12 @@
 
 namespace {
 
-// Image is shrunk 8x by the JPEG decoder to 80 x 60 so each frame is cheap to analyse.
-const int SW = 80, SH = 60, PATCH = 3;
-const uint32_t LOST_HOLD_MS = 400;          // square must be gone this long before the tail stops
-const float STOP_HYST_PCT = 3.0f;           // resume flapping this far below the stop size
-const uint32_t SETTLE_MS = 1500;            // let auto white balance converge, then freeze it
+using SquareFind::W;
+using SquareFind::H;
+using SquareFind::N;
 
-uint8_t small565[SW * SH * 2];
+const uint32_t LOST_HOLD_MS = 500;          // the square must be gone this long before the tail stops
+const float STOP_HYST_PCT = 3.0f;           // resume flapping this far below the stop size
 
 VisionCfg P;
 Vision::TargetCb targetCb = nullptr;
@@ -27,151 +27,35 @@ volatile bool running = false;
 TaskHandle_t task = nullptr;
 Vision::Info inf;
 
-// White balance lock: after the settle time the auto gains are read back and written as manual gains, so the
-// square's colour cannot drift when the scene changes. `locked` = those frozen gains are in use.
-bool locked = false;
-float lockedGain[3] = {1, 1, 1};
-bool autoExp = false;                       // true after `unlock`: exposure and gain run automatically
-bool lockPending = false;                   // freeze white balance once the settle time has passed
-
-// ---------------------------------------------------------------- detection
-
-// Hue (degrees), saturation and value (0..1) of an RGB pixel.
-void toHsv(int r, int g, int b, float &h, float &s, float &v) {
-  int mx = max(r, max(g, b)), mn = min(r, min(g, b));
-  float d = mx - mn;
-  v = mx / 255.0f;
-  s = mx ? d / mx : 0;
-  if (d < 1) { h = 0; return; }
-  if (mx == r)      h = 60.0f * fmodf((g - b) / d + 6.0f, 6.0f);
-  else if (mx == g) h = 60.0f * ((b - r) / d + 2.0f);
-  else              h = 60.0f * ((r - g) / d + 4.0f);
-}
-
-// Hue-based, so an orange-ish or tinted yellow (e.g. RGB 132,77,44) still counts, unlike fixed RGB ratios.
-bool isYellow(int r, int g, int b, const VisionCfg &p) {
-  float h, s, v;
-  toHsv(r, g, b, h, s, v);
-  return s >= p.satMin && v >= p.valMin && h >= p.hueLo && h <= p.hueHi;
-}
-
-// Yellow area in tenths of a percent + average colour of the centre patch.
-uint16_t analyze(camera_fb_t *fb, const VisionCfg &p, uint8_t &ar, uint8_t &ag, uint8_t &ab) {
-  ar = ag = ab = 0;
-  if (!jpg2rgb565(fb->buf, fb->len, small565, JPG_SCALE_8X)) return 0;
-
-  int yellow = 0, cnt = 0;
-  long sr = 0, sg = 0, sb = 0;
-  for (int y = 0; y < SH; y++) {
-    for (int x = 0; x < SW; x++) {
-      int i = (y * SW + x) * 2;
-      uint8_t hi = small565[i], lo = small565[i + 1];
-      int r = hi & 0xF8;
-      int g = ((hi & 0x07) << 5) | ((lo & 0xE0) >> 3);
-      int b = (lo & 0x1F) << 3;
-      if (isYellow(r, g, b, p)) yellow++;
-      if (y >= SH / 2 - PATCH && y < SH / 2 + PATCH && x >= SW / 2 - PATCH && x < SW / 2 + PATCH) {
-        sr += r; sg += g; sb += b; cnt++;
-      }
-    }
-  }
-  if (cnt) { ar = sr / cnt; ag = sg / cnt; ab = sb / cnt; }
-  return (uint32_t)yellow * 1000 / (SW * SH);
-}
-
-// ---------------------------------------------------------------- camera settings
-
-// OV3660 / OV5640-family AWB gain registers: 12-bit, 0x400 = 1.0x (R 0x3400, G 0x3402, B 0x3404).
-float readGain(sensor_t *s, int reg) {
-  int hi = s->get_reg(s, reg, 0xFF), lo = s->get_reg(s, reg + 1, 0xFF);
-  if (hi < 0 || lo < 0) return 1.0f;
-  return (((hi & 0x0F) << 8) | lo) / 1024.0f;
-}
-
-void writeGain(sensor_t *s, int reg, float g) {
-  int v = constrain((int)(g * 1024.0f), 0, 0xFFF);
-  s->set_reg(s, reg, 0xFF, v >> 8);
-  s->set_reg(s, reg + 1, 0xFF, v & 0xFF);
-}
-
-void writeGains(sensor_t *s, float r, float g, float b) {
-  s->set_whitebal(s, 0);                      // auto white balance off, then force these gains
-  s->set_awb_gain(s, 0);
-  writeGain(s, 0x3400, r);
-  writeGain(s, 0x3402, g);
-  writeGain(s, 0x3404, b);
-}
-
-// Saved manual gains win, then the frozen auto gains, otherwise auto white balance is left running.
-void applyWb(sensor_t *s) {
-  if (P.wbManual)  writeGains(s, P.gainR, P.gainG, P.gainB);
-  else if (locked) writeGains(s, lockedGain[0], lockedGain[1], lockedGain[2]);
-  else { s->set_whitebal(s, 1); s->set_awb_gain(s, 1); }
-}
-
-// Locked (default): exposure and gain are fixed so brightness cannot change the square's colour either.
-// Unlocked: the camera's automatic exposure and gain run.
-void applySensor(sensor_t *s) {
-  s->set_brightness(s, 0);
-  s->set_contrast(s, 1);
-  s->set_saturation(s, 2);
-  s->set_gainceiling(s, GAINCEILING_2X);
-  s->set_ae_level(s, 0);
-  if (autoExp) {
-    s->set_gain_ctrl(s, 1);
-    s->set_exposure_ctrl(s, 1);
-    s->set_aec2(s, 1);
-  } else {
-    s->set_gain_ctrl(s, 0);                   // auto gain off
-    s->set_agc_gain(s, 0);
-    s->set_exposure_ctrl(s, 0);               // auto exposure off
-    s->set_aec2(s, 0);
-    s->set_aec_value(s, P.exposure);
-  }
-  applyWb(s);
-}
-
-// Freeze white balance at what the auto algorithm has settled on right now.
-void lockWb(sensor_t *s) {
-  lockedGain[0] = readGain(s, 0x3400);
-  lockedGain[1] = readGain(s, 0x3402);
-  lockedGain[2] = readGain(s, 0x3404);
-  locked = true;
-  applyWb(s);
-  LOG("vision: white balance locked R %.2f G %.2f B %.2f\n", lockedGain[0], lockedGain[1], lockedGain[2]);
-}
+uint8_t *rgb565 = nullptr;                  // 160 x 120 analysis image (decoded straight from the camera JPEG)
+SquareFind::Buffers B = {nullptr, nullptr, nullptr};
 
 // ---------------------------------------------------------------- capture + control task
 
 void captureTask(void *) {
-  float ema = 0;                              // smoothed yellow area %
+  float ema = 0;                            // smoothed square size, % of the view
   uint32_t lastSeen = 0;
   bool tooClose = false;
   float lastHz = -1;
-  uint32_t startT = millis(), fpsT = startT;
+  uint32_t fpsT = millis();
   int frames = 0;
-  lockPending = !P.wbManual && !locked;       // nothing to wait for if gains are already fixed
 
   while (running) {
     camera_fb_t *fb = esp_camera_fb_get();
     if (!fb) { vTaskDelay(pdMS_TO_TICKS(20)); continue; }
 
-    VisionCfg p = P;
-    uint8_t r, g, b;
-    float a = analyze(fb, p, r, g, b) / 10.0f;
     CamServer::publish(fb->buf, fb->len);
+    bool ok = jpg2rgb565(fb->buf, fb->len, rgb565, JPG_SCALE_4X);       // 640x480 -> 160x120
     esp_camera_fb_return(fb);
+    if (!ok) continue;
 
+    VisionCfg p = P;
+    SquareFind::Result r = SquareFind::find(rgb565, B, p.minPct);
     uint32_t now = millis();
-    if (lockPending && now - startT >= SETTLE_MS) {
-      lockPending = false;
-      sensor_t *s = esp_camera_sensor_get();
-      if (s) lockWb(s);
-    }
 
-    if (a >= p.minPct) {
+    if (r.found) {
       lastSeen = now;
-      ema = ema > 0 ? ema * 0.5f + a * 0.5f : a;
+      ema = ema > 0 ? ema * 0.5f + r.areaPct * 0.5f : r.areaPct;
     }
     bool seen = ema > 0 && (now - lastSeen) <= LOST_HOLD_MS;
 
@@ -180,20 +64,24 @@ void captureTask(void *) {
     if (!seen) {
       ema = 0;
       tooClose = false;
-      status = 0;                             // no square: stop
+      status = r.yellowPct >= p.minPct ? 4 : 0;   // 4: something yellow, but not a square -> still no action
     } else if (tooClose ? ema > p.stopPct - STOP_HYST_PCT : ema >= p.stopPct) {
       tooClose = true;
-      status = 3;                             // square fills the view: stop completely
+      status = 3;                               // square fills the view: stop completely
     } else {
       tooClose = false;
       status = 1;
-      // Bigger square -> slower, smaller -> faster. The ramp covers minPct..slowPct (default 1..10 %), so a
-      // few percent of area change is a clearly visible speed change; beyond slowPct it holds fmin until stopPct.
+      // Bigger square -> slower, smaller -> faster; the ramp runs from minPct to slowPct, then holds fmin until stopPct.
       float t = constrain((ema - p.minPct) / (p.slowPct - p.minPct), 0.0f, 1.0f);
       hz = p.fmax + (p.fmin - p.fmax) * t;
     }
 
-    inf.status = status; inf.areaPct = a; inf.hz = hz; inf.r = r; inf.g = g; inf.b = b;
+    inf.status = status;
+    inf.areaPct = r.found ? r.areaPct : 0;
+    inf.yellowPct = r.yellowPct;
+    inf.hz = hz;
+    if (r.found) { inf.box[0] = r.x0; inf.box[1] = r.y0; inf.box[2] = r.x1; inf.box[3] = r.y1; }
+    else { inf.box[0] = inf.box[1] = inf.box[2] = inf.box[3] = 0; }
     frames++;
     if (now - fpsT >= 2000) { inf.fps = frames * 1000.0f / (now - fpsT); frames = 0; fpsT = now; }
 
@@ -209,63 +97,50 @@ void captureTask(void *) {
 // ---------------------------------------------------------------- web page + status
 
 const char PAGE[] PROGMEM = R"HTML(<!doctype html><html><head><meta charset=utf-8>
-<meta name=viewport content="width=device-width,initial-scale=1"><title>Flapper vision</title>
+<meta name=viewport content="width=device-width,initial-scale=1"><title>Flapper yellow square</title>
 <style>body{margin:0;background:#0f1418;color:#e6edf3;font:16px system-ui;text-align:center}
-img{width:100%;max-width:640px;background:#000;border-radius:12px;margin-top:12px}
+.vid{position:relative;max-width:640px;margin:12px auto 0}.vid img,.vid canvas{width:100%;display:block;border-radius:12px;background:#000;min-height:120px}
+.vid canvas{position:absolute;left:0;top:0}
 .card{max-width:640px;margin:12px auto;padding:14px;background:#1a222a;border-radius:16px;text-align:left}
-.big{font-size:28px;font-weight:700}.bar{height:14px;background:#2b3641;border-radius:8px;position:relative;overflow:hidden}
+.big{font-size:26px;font-weight:700}.bar{height:14px;background:#2b3641;border-radius:8px;position:relative;overflow:hidden;margin-top:8px}
 .fill{height:100%;background:#ffd400;width:0}.mark{position:absolute;top:0;bottom:0;width:2px;background:#ff5252}
 small{color:#9aa7b3}button{font:inherit;padding:10px 12px;margin:4px 4px 4px 0;border:0;border-radius:12px;background:#2b6fb5;color:#fff}
-.g{background:#3a4652}label{display:block;margin-top:10px}input[type=range]{width:100%}</style></head><body>
+.g{background:#3a4652}</style></head><body>
 <div class=card><b>Control mode</b><br>
 <button class=g onclick="m('udp')">UDP sender (camera off)</button><button>Yellow square</button><button class=g onclick="m('tag')">AprilTag</button></div>
-<img id=v alt="video"><div><button class=g onclick="reconnect()">Reconnect video</button></div><div class=card><div class=big id=st>...</div>
-<div class=bar><div class=fill id=f></div><div class=mark id=m></div></div>
-<small id=info></small></div>
-<div class=card><b>Tune</b><br><small>The camera locks its white balance, exposure and gain about 1.5 s after start so the
-square's colour stays put. Put the yellow square in the centre, then:</small><br>
-<button onclick="c('calibrate')">Calibrate yellow</button><br>
-<small>Camera: <b id=cam></b></small><br>
-<button class=g onclick="c('unlock')">Unlock (auto exposure / WB / gain)</button>
-<button onclick="c('lock')">Lock now</button>
-<br><small>Aim at plain white paper in the centre, then:</small><br>
-<button onclick="c('whitecal')">White balance</button><button class=g onclick="c('wb auto')">Auto WB</button>
-<label>Slow-down range ends at <b id=sl></b>% <small>(speed ramps from ~1% to this)</small>
-<input type=range id=slow min=3 max=40 step=1 onchange="c('slowarea '+this.value)"></label>
-<label>Tail stops at <b id=sp></b>% of view
-<input type=range id=stop min=10 max=90 step=1 onchange="c('stoparea '+this.value)"></label>
-<label>Exposure <b id=ex></b> <input type=range id=exp min=100 max=1200 step=25 onchange="c('exposure '+this.value)"></label>
-<button class=g onclick="c('save')">Save to robot</button><br><small id=out></small></div>
+<div class=vid><img id=v alt="video"><canvas id=cv></canvas></div>
+<div class=card><div class=big id=st>...</div>
+<div class=bar><div class=fill id=f></div><div class=mark id=mk></div></div>
+<small id=info></small><br><small id=out></small></div>
 <script>
-const v=document.getElementById('v');v.src='http://'+location.hostname+':81/stream';
-v.onerror=()=>setTimeout(()=>v.src='http://'+location.hostname+':81/stream?'+Date.now(),1000);
-const $=id=>document.getElementById(id);let busy=0;
-function m(x){if(x=='udp'&&!confirm('Switch to UDP mode? The camera and this page turn off.'))return;c(x);if(x!='udp')waitReload(x=='tag'?'tags':'slow')}
+const $=id=>document.getElementById(id),v=$('v'),cv=$('cv'),cx=cv.getContext('2d');
+// Video: a loop of independent still frames. One slow or lost request costs one frame, never the whole feed.
+const im=new Image();let nf=0,last=Date.now();
+im.onload=()=>{v.src=im.src;last=Date.now();setTimeout(next,60)};im.onerror=()=>setTimeout(next,400);
+function next(){im.src='/capture?'+(nf++)+'_'+Date.now()}next();
+async function c(x){try{$('out').textContent=await (await fetch('/cmd?c='+encodeURIComponent(x))).text()}catch(e){$('out').textContent='failed'}}
+function m(x){if(x=='udp'&&!confirm('Switch to UDP mode? The camera and this page turn off.'))return;c(x);if(x!='udp')waitReload(x=='tag'?'tags':'box')}
 async function waitReload(key){$('out').textContent='switching... this page reloads when the robot is ready';
  await new Promise(r=>setTimeout(r,1500));
  for(let i=0;i<40;i++){try{const t=await (await fetch('/status',{cache:'no-store'})).text();if(t.includes('"'+key+'"')){location.reload();return}}catch(e){}
   await new Promise(r=>setTimeout(r,700))}$('out').textContent='robot did not come back - check it is powered and on Wi-Fi'}
-function reconnect(){v.src='http://'+location.hostname+':81/stream?'+Date.now()}
-async function c(x){try{$('out').textContent=await (await fetch('/cmd?c='+encodeURIComponent(x))).text()}catch(e){$('out').textContent='failed'}busy=Date.now()+2500}
-async function tick(){try{const s=await (await fetch('/status')).json();
- if(Date.now()>busy){$('slow').value=s.slow;$('stop').value=s.stop;$('exp').value=s.exp}
- $('sl').textContent=$('slow').value;$('sp').textContent=$('stop').value;$('ex').textContent=$('exp').value;
- const n=['NO SQUARE - tail stopped','TRACKING','','TOO CLOSE - tail stopped'];
- $('st').textContent=n[s.status]||'?';
- $('cam').textContent=s.cam;
- $('f').style.width=Math.min(100,s.area)+'%';
- $('m').style.left=s.stop+'%';
- $('info').textContent='yellow '+s.area.toFixed(1)+'%  |  tail '+s.hz.toFixed(1)+' Hz  |  centre RGB '+s.r+','+s.g+','+s.b+'  |  '+s.fps.toFixed(0)+' fps'
+const NAME={0:'NO YELLOW',1:'SQUARE - TRACKING',3:'TOO CLOSE - TAIL STOPPED',4:'YELLOW, BUT NOT A SQUARE'};
+async function tick(){try{const s=await (await fetch('/status',{cache:'no-store'})).json();
+ $('st').textContent=NAME[s.status]||'?';
+ $('f').style.width=Math.min(100,s.area)+'%';$('mk').style.left=s.stop+'%';
+ $('info').textContent='square '+s.area.toFixed(1)+'% of view  |  tail '+s.hz.toFixed(1)+' Hz  |  '+s.fps.toFixed(0)+' fps  |  video '+(Date.now()-last<1500?'live':'reconnecting')
+ cv.width=v.clientWidth;cv.height=v.clientHeight;cx.clearRect(0,0,cv.width,cv.height);
+ if(s.status==1||s.status==3){const k=cv.width/160,b=s.box;cx.strokeStyle='#ffd400';cx.lineWidth=3;cx.strokeRect(b[0]*k,b[1]*k,(b[2]-b[0]+1)*k,(b[3]-b[1]+1)*k)}
 }catch(e){}setTimeout(tick,500)}tick();
 </script></body></html>)HTML";
 
 size_t statusJson(char *b, size_t n) {
   VisionCfg p = P;
   return snprintf(b, n,
-           "{\"status\":%u,\"area\":%.1f,\"hz\":%.2f,\"r\":%u,\"g\":%u,\"b\":%u,\"fps\":%.1f,"
-           "\"stop\":%.1f,\"min\":%.1f,\"slow\":%.1f,\"fmax\":%.1f,\"fmin\":%.1f,\"exp\":%u,\"cam\":\"%s\"}",
-           inf.status, inf.areaPct, inf.hz, inf.r, inf.g, inf.b, inf.fps, p.stopPct, p.minPct, p.slowPct, p.fmax, p.fmin,
-           p.exposure, autoExp ? "AUTO (unlocked)" : lockPending ? "settling..." : "LOCKED");
+           "{\"status\":%u,\"area\":%.1f,\"yellow\":%.1f,\"hz\":%.2f,\"fps\":%.1f,\"stop\":%.1f,\"min\":%.1f,\"slow\":%.1f,"
+           "\"fmax\":%.1f,\"fmin\":%.1f,\"box\":[%d,%d,%d,%d]}",
+           inf.status, inf.areaPct, inf.yellowPct, inf.hz, inf.fps, p.stopPct, p.minPct, p.slowPct, p.fmax, p.fmin,
+           inf.box[0], inf.box[1], inf.box[2], inf.box[3]);
 }
 
 }  // namespace
@@ -277,10 +152,18 @@ bool Vision::begin(const VisionCfg &cfg, TargetCb cb, CamServer::CmdFn cmd) {
   P = cfg;
   targetCb = cb;
   inf = Info();
-  locked = false;
-  autoExp = false;
 
   if (!psramFound()) { LOG("vision: no PSRAM (enable OPI PSRAM)\n"); return false; }
+
+  rgb565 = (uint8_t *)ps_malloc((size_t)N * 2);
+  B.mask = (uint8_t *)ps_malloc(N);
+  B.tmp = (uint8_t *)ps_malloc(N);
+  B.queue = (uint16_t *)ps_malloc((size_t)N * 2);
+  if (!rgb565 || !B.mask || !B.tmp || !B.queue) {
+    free(rgb565); free(B.mask); free(B.tmp); free(B.queue);
+    rgb565 = nullptr; B.mask = B.tmp = nullptr; B.queue = nullptr;
+    return false;
+  }
 
   camera_config_t c = {};
   c.ledc_channel = LEDC_CHANNEL_7;            // XIAO ESP32S3 Sense camera pins
@@ -293,20 +176,32 @@ bool Vision::begin(const VisionCfg &cfg, TargetCb cb, CamServer::CmdFn cmd) {
   c.xclk_freq_hz = 20000000;
   c.pixel_format = PIXFORMAT_JPEG;
   c.frame_size = FRAMESIZE_VGA;
-  c.jpeg_quality = 10;
+  c.jpeg_quality = 12;
   c.fb_count = 2;
   c.fb_location = CAMERA_FB_IN_PSRAM;
   c.grab_mode = CAMERA_GRAB_LATEST;
 
   esp_err_t e = esp_camera_init(&c);
   if (e != ESP_OK) { LOG("vision: camera init failed 0x%x\n", e); return false; }
-  applySensor(esp_camera_sensor_get());
+
+  // Stock automatic settings (auto exposure, gain and white balance) give the normal, clean picture.
+  // Detection handles tint and brightness itself; nothing here fights the sensor.
+  sensor_t *s = esp_camera_sensor_get();
+  s->set_whitebal(s, 1);
+  s->set_awb_gain(s, 1);
+  s->set_wb_mode(s, 0);
+  s->set_exposure_ctrl(s, 1);
+  s->set_aec2(s, 1);
+  s->set_gain_ctrl(s, 1);
+  s->set_brightness(s, 0);
+  s->set_contrast(s, 0);
+  s->set_saturation(s, 1);
 
   if (!CamServer::start(PAGE, statusJson, cmd)) { esp_camera_deinit(); return false; }
 
   running = true;
   xTaskCreatePinnedToCore(captureTask, "vision", 8192, nullptr, 1, &task, 1);
-  LOG("vision: running, video at http://<ip>/ (stream :81/stream)\n");
+  LOG("vision: running, video at http://<ip>/\n");
   return true;
 }
 
@@ -316,107 +211,85 @@ void Vision::end() {
   for (int i = 0; i < 50 && task; i++) vTaskDelay(pdMS_TO_TICKS(20));   // wait for the capture task to exit
   CamServer::stop();
   esp_camera_deinit();
-  locked = false;
+  free(rgb565); free(B.mask); free(B.tmp); free(B.queue);
+  rgb565 = nullptr; B.mask = B.tmp = nullptr; B.queue = nullptr;
   LOG("vision: stopped\n");
 }
 
 bool Vision::active() { return running; }
-
-void Vision::setParams(const VisionCfg &cfg) {
-  P = cfg;
-  if (running) {
-    sensor_t *s = esp_camera_sensor_get();
-    if (s) { if (!autoExp) s->set_aec_value(s, P.exposure); applyWb(s); }
-  }
-}
-
-// `exposure N`: take manual control of exposure and gain at this value.
-void Vision::setExposure(const VisionCfg &cfg) {
-  P = cfg;
-  autoExp = false;
-  if (running) { sensor_t *s = esp_camera_sensor_get(); if (s) applySensor(s); }
-}
-
-// `wb auto`: only white balance goes back to automatic (exposure and gain stay as they are).
-void Vision::unlockWb(VisionCfg &cfg) {
-  cfg.wbManual = false;
-  P.wbManual = false;
-  locked = false;
-  lockPending = false;
-  if (running) { sensor_t *s = esp_camera_sensor_get(); if (s) applyWb(s); }
-}
-
-// `unlock`: white balance, exposure and gain all run automatically so the camera can re-adapt to the scene.
-bool Vision::unlock(VisionCfg &cfg, char *msg, size_t n) {
-  if (!running) { snprintf(msg, n, "not tracking"); return false; }
-  autoExp = true;
-  unlockWb(cfg);
-  applySensor(esp_camera_sensor_get());
-  snprintf(msg, n, "ok camera UNLOCKED: auto white balance, exposure and gain. Send `lock` to freeze it again");
-  return true;
-}
-
-// `lock`: freeze white balance, exposure and gain at whatever the camera is doing right now (the current auto
-// result), so the square's colour stops changing. Replaces any saved manual white-balance gains.
-bool Vision::lockNow(VisionCfg &cfg, char *msg, size_t n) {
-  if (!running) { snprintf(msg, n, "not tracking"); return false; }
-  sensor_t *s = esp_camera_sensor_get();
-  if (!s) { snprintf(msg, n, "no camera"); return false; }
-
-  // Exposure registers (OV3660, 20-bit, low 4 bits fractional). Switching auto exposure/gain off holds these values.
-  int e0 = s->get_reg(s, 0x3500, 0x0F), e1 = s->get_reg(s, 0x3501, 0xFF), e2 = s->get_reg(s, 0x3502, 0xF0);
-  autoExp = false;
-  s->set_exposure_ctrl(s, 0);
-  s->set_aec2(s, 0);
-  s->set_gain_ctrl(s, 0);
-  if (e0 >= 0 && e1 >= 0 && e2 >= 0) cfg.exposure = constrain((((e0 & 0x0F) << 12) | (e1 << 4) | (e2 >> 4)), 0, 1200);
-  cfg.wbManual = false;
-  P.wbManual = false;
-  P.exposure = cfg.exposure;
-  lockPending = false;
-  lockWb(s);
-  snprintf(msg, n, "ok camera LOCKED: white balance R %.2f G %.2f B %.2f, exposure ~%u, gain fixed",
-           lockedGain[0], lockedGain[1], lockedGain[2], cfg.exposure);
-  return true;
-}
-
-// Fit the yellow hue/saturation/brightness window to what the camera currently sees in the centre patch.
-bool Vision::calibrateYellow(VisionCfg &cfg, char *msg, size_t n) {
-  if (!running) { snprintf(msg, n, "not tracking"); return false; }
-  float h, s, v;
-  toHsv(inf.r, inf.g, inf.b, h, s, v);
-  if (s < 0.15f || v < 0.08f) {
-    snprintf(msg, n, "centre is not coloured enough (RGB %u,%u,%u): put the square in the middle", inf.r, inf.g, inf.b);
-    return false;
-  }
-  cfg.hueLo = h - 18.0f;
-  cfg.hueHi = h + 18.0f;
-  cfg.satMin = max(0.20f, s * 0.6f);
-  cfg.valMin = max(0.08f, v * 0.5f);
-  visionSanitize(cfg);
-  snprintf(msg, n, "ok yellow = RGB %u,%u,%u -> hue %.0f..%.0f sat>=%.2f val>=%.2f",
-           inf.r, inf.g, inf.b, cfg.hueLo, cfg.hueHi, cfg.satMin, cfg.valMin);
-  return true;
-}
-
-// Point the camera at plain white paper, centred: sets manual R/G/B gains so that patch becomes neutral grey/white.
-bool Vision::whiteBalance(VisionCfg &cfg, char *msg, size_t n) {
-  if (!running) { snprintf(msg, n, "not tracking"); return false; }
-  sensor_t *s = esp_camera_sensor_get();
-  if (inf.r < 25 || inf.g < 25 || inf.b < 25) { snprintf(msg, n, "centre too dark (RGB %u,%u,%u)", inf.r, inf.g, inf.b); return false; }
-  float gr, gg, gb;
-  if (cfg.wbManual)  { gr = cfg.gainR; gg = cfg.gainG; gb = cfg.gainB; }
-  else if (locked)   { gr = lockedGain[0]; gg = lockedGain[1]; gb = lockedGain[2]; }
-  else               { gr = readGain(s, 0x3400); gg = readGain(s, 0x3402); gb = readGain(s, 0x3404); }
-  float avg = (inf.r + inf.g + inf.b) / 3.0f;
-  cfg.gainR = gr * avg / inf.r;
-  cfg.gainG = gg * avg / inf.g;
-  cfg.gainB = gb * avg / inf.b;
-  cfg.wbManual = true;
-  visionSanitize(cfg);
-  snprintf(msg, n, "ok white balance: gains R %.2f G %.2f B %.2f (patch was RGB %u,%u,%u)",
-           cfg.gainR, cfg.gainG, cfg.gainB, inf.r, inf.g, inf.b);
-  return true;
-}
-
+void Vision::setParams(const VisionCfg &cfg) { P = cfg; }
 Vision::Info Vision::info() { return inf; }
+
+// ---------------------------------------------------------------- self test (no camera needed)
+
+namespace {
+
+void put(uint8_t *img, int x, int y, int r, int g, int b) {
+  if (x < 0 || x >= W || y < 0 || y >= H) return;
+  int i = y * W + x;
+  img[2 * i] = (r & 0xF8) | (g >> 5);
+  img[2 * i + 1] = ((g & 0x1C) << 3) | (b >> 3);
+}
+
+enum Shape { SQUARE, ROTATED, CIRCLE, TRIANGLE, THIN, SPECKLE, BIG };
+
+void scene(uint8_t *img, Shape sh, int bg[3], int fg[3]) {
+  for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) put(img, x, y, bg[0], bg[1], bg[2]);
+  const int cx = 80, cy = 60;
+  for (int y = 0; y < H; y++) {
+    for (int x = 0; x < W; x++) {
+      int dx = x - cx, dy = y - cy;
+      bool in = false;
+      switch (sh) {
+        case SQUARE:   in = abs(dx) < 20 && abs(dy) < 20; break;                          // 40x40
+        case ROTATED:  in = (abs(dx) + abs(dy)) < 28; break;                              // diamond ~ 40 px side
+        case CIRCLE:   in = dx * dx + dy * dy < 24 * 24; break;
+        case TRIANGLE: in = dy > -25 && dy < 25 && abs(dx) * 50 < (dy + 25) * 25; break;
+        case THIN:     in = abs(dx) < 40 && abs(dy) < 5; break;                           // 80 x 10
+        case SPECKLE:  in = ((x * 7 + y * 13) % 23) == 0; break;                          // scattered pixels
+        case BIG:      in = abs(dx) < 62 && abs(dy) < 50; break;                          // cropped, > 50 % of view
+      }
+      if (in) put(img, x, y, fg[0], fg[1], fg[2]);
+    }
+  }
+}
+
+}  // namespace
+
+// `selftest`: runs the real detector on synthetic images and reports what it found.
+bool Vision::selfTest(char *msg, size_t n) {
+  uint8_t *img = (uint8_t *)ps_malloc((size_t)N * 2);
+  SquareFind::Buffers b = {(uint8_t *)ps_malloc(N), (uint8_t *)ps_malloc(N), (uint16_t *)ps_malloc((size_t)N * 2)};
+  if (!img || !b.mask || !b.tmp || !b.queue) { free(img); free(b.mask); free(b.tmp); free(b.queue); snprintf(msg, n, "no memory"); return false; }
+
+  struct Case { const char *name; Shape sh; int bg[3]; int fg[3]; bool want; };
+  const Case cases[] = {
+    {"square",            SQUARE,   {200, 200, 200}, {235, 215, 40},  true},
+    {"rotated square",    ROTATED,  {200, 200, 200}, {235, 215, 40},  true},
+    {"orange-ish square", SQUARE,   {200, 200, 200}, {232, 150, 20},  true},
+    {"blue-tint square",  SQUARE,   {150, 165, 215}, {170, 170, 90},  true},
+    {"dim square",        SQUARE,   {70, 70, 70},    {120, 105, 15},  true},
+    {"big cropped",       BIG,      {200, 200, 200}, {235, 215, 40},  true},
+    {"circle",            CIRCLE,   {200, 200, 200}, {235, 215, 40},  false},
+    {"triangle",          TRIANGLE, {200, 200, 200}, {235, 215, 40},  false},
+    {"thin bar",          THIN,     {200, 200, 200}, {235, 215, 40},  false},
+    {"speckle",           SPECKLE,  {200, 200, 200}, {235, 215, 40},  false},
+    {"red square",        SQUARE,   {200, 200, 200}, {220, 30, 30},   false},
+  };
+  int pass = 0, total = 0;
+  String out;
+  for (const Case &c : cases) {
+    int bg[3] = {c.bg[0], c.bg[1], c.bg[2]}, fg[3] = {c.fg[0], c.fg[1], c.fg[2]};
+    scene(img, c.sh, bg, fg);
+    SquareFind::Result r = SquareFind::find(img, b, 0.5f);
+    bool ok = r.found == c.want;
+    total++; pass += ok;
+    char t[80];
+    snprintf(t, sizeof t, "%s%s:%s", out.length() ? " | " : "", c.name, ok ? "ok" : (c.want ? "MISSED" : "FALSE"));
+    out += t;
+    if (r.found) { snprintf(t, sizeof t, "(%.1f%%)", r.areaPct); out += t; }
+  }
+  free(img); free(b.mask); free(b.tmp); free(b.queue);
+  snprintf(msg, n, "%d/%d: %s", pass, total, out.c_str());
+  return pass == total;
+}

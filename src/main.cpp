@@ -208,8 +208,7 @@ static String camCmd(const String &c) {
   if (w == "udp" || w == "manual") { postInternal(3, 0); return "switching to UDP mode (camera off); this page stops working"; }
   if (w == "yellow" || w == "track") { postInternal(3, 1); return "switching to yellow tracking; reloading..."; }
   if (w == "tag") { postInternal(3, 2); return "switching to AprilTag; reloading..."; }
-  static const char *ok[] = {"calibrate", "whitecal", "wb", "gains", "hue", "fmax", "fmin", "stoparea", "slowarea",
-                             "min", "exposure", "sat", "val", "lock", "unlock", "tagsize", "calibtag", "tagmap",
+  static const char *ok[] = {"fmax", "fmin", "stoparea", "slowarea", "min", "tagsize", "calibtag", "tagmap",
                              "tagturn", "taghold", "tagdecimate", "tagflip", "intrinsics", "save", "status"};
   for (const char *p : ok)
     if (c.startsWith(p)) return handle(c);
@@ -399,53 +398,23 @@ static String handle(String s) {
   if (cmd == "taghold")     { cfg.tag.holdMs = (int)v; tagSanitize(cfg.tag); Tags::setParams(cfg.tag); return "ok hold " + String(cfg.tag.holdMs) + " ms"; }
   if (cmd == "tagdecimate") { cfg.tag.decimate = v; tagSanitize(cfg.tag); Tags::setParams(cfg.tag); return "ok decimate " + String(cfg.tag.decimate, 1); }
   if (cmd == "tagflip")     { cfg.tag.vflip = v != 0; Tags::setParams(cfg.tag); return String("ok vflip ") + (cfg.tag.vflip ? "on" : "off"); }
-  // --- yellow tracking tuning (see README) ---
-  if (cmd == "calibrate" || cmd == "whitecal") {
-    char b[160];
-    bool ok = cmd == "calibrate" ? Vision::calibrateYellow(cfg.vision, b, sizeof b)
-                                 : Vision::whiteBalance(cfg.vision, b, sizeof b);
-    if (ok) Vision::setParams(cfg.vision);
-    return ok ? String(b) : String("err ") + b;
+  // --- yellow square mode: only the size limits are adjustable (everything else is automatic) ---
+  if (cmd == "selftest") {                                    // run the square detector on synthetic images
+    char b[420];
+    bool ok = Vision::selfTest(b, sizeof b);
+    return String(ok ? "ok " : "FAIL ") + b;
   }
-  if (cmd == "wb" && arg.startsWith("auto")) { Vision::unlockWb(cfg.vision); return "ok white balance auto"; }
-  if (cmd == "lock" || cmd == "unlock") {                    // freeze / release white balance + exposure + gain
-    char b[160];
-    bool ok = cmd == "lock" ? Vision::lockNow(cfg.vision, b, sizeof b) : Vision::unlock(cfg.vision, b, sizeof b);
-    return ok ? String(b) : String("err ") + b;
-  }
-  if (cmd == "gains") {                                       // gains <r> <g> <b>, 1.0 = neutral
-    float r, g, b;
-    if (sscanf(arg.c_str(), "%f %f %f", &r, &g, &b) != 3) return "err usage: gains <r> <g> <b>";
-    cfg.vision.gainR = r; cfg.vision.gainG = g; cfg.vision.gainB = b; cfg.vision.wbManual = true;
-    visionSanitize(cfg.vision);
-    Vision::setParams(cfg.vision);
-    return "ok gains";
-  }
-  if (cmd == "hue") {                                         // hue <lo> <hi>  (degrees, yellow = 60)
-    float lo, hi;
-    if (sscanf(arg.c_str(), "%f %f", &lo, &hi) != 2) return "err usage: hue <lo> <hi>";
-    cfg.vision.hueLo = lo; cfg.vision.hueHi = hi;
-    visionSanitize(cfg.vision);
-    Vision::setParams(cfg.vision);
-    return "ok hue " + String(cfg.vision.hueLo, 0) + ".." + String(cfg.vision.hueHi, 0);
-  }
-  if (cmd == "fmax" || cmd == "fmin" || cmd == "stoparea" || cmd == "slowarea" || cmd == "min" ||
-      cmd == "exposure" || cmd == "sat" || cmd == "val") {
+  if (cmd == "fmax" || cmd == "fmin" || cmd == "stoparea" || cmd == "slowarea" || cmd == "min") {
     if (cmd == "fmax") cfg.vision.fmax = v;
     if (cmd == "fmin") cfg.vision.fmin = v;
     if (cmd == "stoparea") cfg.vision.stopPct = v;
     if (cmd == "slowarea") cfg.vision.slowPct = v;
     if (cmd == "min") cfg.vision.minPct = v;
-    if (cmd == "exposure") cfg.vision.exposure = (int)v;
-    if (cmd == "sat") cfg.vision.satMin = v;
-    if (cmd == "val") cfg.vision.valMin = v;
     visionSanitize(cfg.vision);
-    if (cmd == "exposure") Vision::setExposure(cfg.vision);     // manual exposure + fixed gain at this value
-    else Vision::setParams(cfg.vision);
-    char b[160];
-    snprintf(b, sizeof b, "ok track fmax=%.1f fmin=%.1f min=%.1f%% slow=%.1f%% stop=%.0f%% exposure=%u hue=%.0f..%.0f sat>=%.2f val>=%.2f",
-             cfg.vision.fmax, cfg.vision.fmin, cfg.vision.minPct, cfg.vision.slowPct, cfg.vision.stopPct,
-             cfg.vision.exposure, cfg.vision.hueLo, cfg.vision.hueHi, cfg.vision.satMin, cfg.vision.valMin);
+    Vision::setParams(cfg.vision);
+    char b[120];
+    snprintf(b, sizeof b, "ok yellow: fmax=%.1f fmin=%.1f min=%.1f%% slow=%.1f%% stop=%.0f%%",
+             cfg.vision.fmax, cfg.vision.fmin, cfg.vision.minPct, cfg.vision.slowPct, cfg.vision.stopPct);
     return String(b);
   }
   if (cmd == "3" || cmd == "sleep") {

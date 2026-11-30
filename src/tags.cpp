@@ -226,7 +226,6 @@ input[type=text]{font:inherit;padding:9px;border-radius:10px;border:1px solid #3
 <div class=card><b>Control mode</b><br>
 <button class=g onclick="m('udp')">UDP sender (camera off)</button><button class=g onclick="m('yellow')">Yellow square</button><button>AprilTag</button></div>
 <div class=vid><img id=v alt="video"><canvas id=cv></canvas></div>
-<div><button class=g onclick="reconnect()">Reconnect video</button></div>
 <div class=card><div class=big id=st>...</div><small id=info></small>
 <table id=tb><tr><th>ID<th>dist m<th>x m<th>y m<th>z m<th>yaw<th>pitch<th>roll</table></div>
 <div class=card><b>Tune</b><br><small>Tag IDs: 1 flap, 2 right, 3 left, 4 stop (change with <code>tagmap 1 2 3 4</code>).
@@ -238,14 +237,15 @@ Tag size and distance calibration make the metres accurate.</small><br>
 <button class=g onclick="c('save')">Save to robot</button><br><small id=out></small></div>
 <script>
 const $=id=>document.getElementById(id),v=$('v'),cv=$('cv'),cx=cv.getContext('2d');
-v.src='http://'+location.hostname+':81/stream';
-v.onerror=()=>setTimeout(()=>v.src='http://'+location.hostname+':81/stream?'+Date.now(),1000);
+// Video: a loop of independent still frames. One slow or lost request costs one frame, never the whole feed.
+const im=new Image();let nf=0,last=Date.now();
+im.onload=()=>{v.src=im.src;last=Date.now();setTimeout(next,80)};im.onerror=()=>setTimeout(next,400);
+function next(){im.src='/capture?'+(nf++)+'_'+Date.now()}next();
 function m(x){if(x=='udp'&&!confirm('Switch to UDP mode? The camera and this page turn off.'))return;c(x);if(x!='udp')waitReload(x=='tag'?'tags':'slow')}
 async function waitReload(key){$('out').textContent='switching... this page reloads when the robot is ready';
  await new Promise(r=>setTimeout(r,1500));
  for(let i=0;i<40;i++){try{const t=await (await fetch('/status',{cache:'no-store'})).text();if(t.includes('"'+key+'"')){location.reload();return}}catch(e){}
   await new Promise(r=>setTimeout(r,700))}$('out').textContent='robot did not come back - check it is powered and on Wi-Fi'}
-function reconnect(){v.src='http://'+location.hostname+':81/stream?'+Date.now()}
 async function c(x){if(!x)return;try{$('out').textContent=await (await fetch('/cmd?c='+encodeURIComponent(x))).text()}catch(e){$('out').textContent='failed'}}
 const ACT=['STOP','FLAP','TURN LEFT','TURN RIGHT'];
 function draw(s){cv.width=v.clientWidth;cv.height=v.clientHeight;const k=cv.width/640;cx.clearRect(0,0,cv.width,cv.height);
@@ -255,7 +255,7 @@ function draw(s){cv.width=v.clientWidth;cv.height=v.clientHeight;const k=cv.widt
   cx.fillText('ID '+t.id+'  '+t.d.toFixed(2)+' m',t.c[0][0]*k,t.c[0][1]*k-8);}}
 async function tick(){try{const s=await (await fetch('/status')).json();
  $('st').textContent=(s.tags.length?'TAG '+s.tags.map(t=>t.id).join(', '):'no tag')+'  →  '+ACT[s.action];
- $('info').textContent='detect '+s.ms+' ms  |  '+s.fps.toFixed(1)+' det/s  |  tag '+(s.size*100).toFixed(2)+' cm  |  fx '+s.fx.toFixed(0)+'  |  camera '+s.cam;
+ $('info').textContent='detect '+s.ms+' ms  |  '+s.fps.toFixed(1)+' det/s  |  tag '+(s.size*100).toFixed(2)+' cm  |  fx '+s.fx.toFixed(0)+'  |  video '+(Date.now()-last<2500?'live':'reconnecting');
  $('tb').innerHTML='<tr><th>ID<th>dist m<th>x m<th>y m<th>z m<th>yaw<th>pitch<th>roll</tr>'+s.tags.map(t=>'<tr><td>'+t.id+'<td>'+t.d.toFixed(2)+'<td>'+t.x.toFixed(2)+'<td>'+t.y.toFixed(2)+'<td>'+t.z.toFixed(2)+'<td>'+t.yaw.toFixed(0)+'<td>'+t.pitch.toFixed(0)+'<td>'+t.roll.toFixed(0)).join('');
  draw(s);}catch(e){}setTimeout(tick,400)}tick();
 </script></body></html>)HTML";

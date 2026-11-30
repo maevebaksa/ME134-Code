@@ -18,6 +18,8 @@ CamServer::CmdFn cmdFn = nullptr;
 volatile bool up = false;
 volatile int nViewers = 0;
 SemaphoreHandle_t mtx = nullptr;
+uint8_t *capBuf = nullptr;                  // private copy used by /capture (one request at a time)
+volatile uint32_t lastCaptureMs = 0;
 uint8_t *jpg = nullptr;                     // newest frame, shared with the handlers
 size_t jpgLen = 0;
 volatile uint32_t seq = 0;
@@ -54,20 +56,25 @@ esp_err_t cmdH(httpd_req_t *req) {
   return httpd_resp_send(req, r.c_str(), HTTPD_RESP_USE_STRLEN);
 }
 
+// /capture: the newest frame as a single JPEG. The web pages poll this in a loop instead of holding a long-lived
+// stream open, so a slow or dropped request only costs one frame. A request also counts as a "viewer" for
+// two seconds, which keeps the AprilTag mode encoding frames only while somebody is looking.
 esp_err_t captureH(httpd_req_t *req) {
-  uint8_t *tmp = (uint8_t *)ps_malloc(JPG_MAX);
-  if (!tmp) return ESP_FAIL;
+  lastCaptureMs = millis();
+  if (!capBuf) return ESP_FAIL;
   size_t len = 0;
-  if (xSemaphoreTake(mtx, pdMS_TO_TICKS(500))) {
-    len = jpgLen;
-    memcpy(tmp, jpg, len);
-    xSemaphoreGive(mtx);
+  for (int i = 0; i < 50 && !len; i++) {                // first request after a mode start: wait for a frame
+    if (xSemaphoreTake(mtx, pdMS_TO_TICKS(100))) {
+      len = jpgLen;
+      if (len) memcpy(capBuf, jpg, len);
+      xSemaphoreGive(mtx);
+    }
+    if (!len) vTaskDelay(pdMS_TO_TICKS(30));
   }
   httpd_resp_set_type(req, "image/jpeg");
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-  esp_err_t r = len ? httpd_resp_send(req, (const char *)tmp, len) : httpd_resp_send_500(req);
-  free(tmp);
-  return r;
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  return len ? httpd_resp_send(req, (const char *)capBuf, len) : httpd_resp_send_500(req);
 }
 
 // Clients that ask for /stream on port 80 are sent to the stream server on port 81.
@@ -177,8 +184,10 @@ bool CamServer::start(const char *page, StatusFn status, CmdFn cmd) {
   statusFn = status;
   cmdFn = cmd;
   jpg = (uint8_t *)ps_malloc(JPG_MAX);
+  capBuf = (uint8_t *)ps_malloc(JPG_MAX);
   mtx = xSemaphoreCreateMutex();
-  if (!jpg || !mtx) { free(jpg); jpg = nullptr; return false; }
+  if (!jpg || !capBuf || !mtx) { free(jpg); free(capBuf); jpg = capBuf = nullptr; return false; }
+  lastCaptureMs = 0;
   jpgLen = 0;
   seq = 0;
   nViewers = 0;
@@ -190,6 +199,8 @@ bool CamServer::start(const char *page, StatusFn status, CmdFn cmd) {
   c.ctrl_port = 32768;
   c.max_uri_handlers = 8;
   c.stack_size = 6144;
+  c.lru_purge_enable = true;                  // if sockets run out, drop the least recently used (a dead browser tab)
+  c.send_wait_timeout = 3;                    // a stalled client is cut off after 3 s so it cannot hold the server
   if (httpd_start(&ctl, &c) == ESP_OK) {
     reg(ctl, "/", pageH);
     reg(ctl, "/status", statusH);
@@ -218,11 +229,12 @@ void CamServer::stop() {
   if (strm) { httpd_stop(strm); strm = nullptr; }
   if (ctl) { httpd_stop(ctl); ctl = nullptr; }
   free(jpg); jpg = nullptr;
+  free(capBuf); capBuf = nullptr;
   if (mtx) { vSemaphoreDelete(mtx); mtx = nullptr; }
 }
 
 bool CamServer::running() { return up; }
-int CamServer::viewers() { return nViewers; }
+int CamServer::viewers() { return nViewers + ((lastCaptureMs && (millis() - lastCaptureMs) < 2500) ? 1 : 0); }
 
 void CamServer::publish(const uint8_t *data, size_t len) {
   if (!up || !mtx || len > JPG_MAX) return;
