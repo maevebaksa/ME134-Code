@@ -32,8 +32,8 @@
 #define LOG(...)
 #endif
 
-enum State : uint8_t { ST_STANDBY, ST_FLAP, ST_SLEEP, ST_TRACK, ST_TAG };
-static const char *const STATE_NAME[] = {"standby", "flap", "sleep", "track", "tag"};
+enum State : uint8_t { ST_STANDBY, ST_FLAP, ST_SLEEP, ST_TRACK, ST_TAG, ST_DECK, ST_MANUALCAM };
+static const char *const STATE_NAME[] = {"standby", "flap", "sleep", "track", "tag", "deck", "manualcam"};
 
 static const uint32_t RTC_MAGIC       = 0xF1A9BEEF;
 static const uint32_t CONNECT_MS      = 15000;   // cold-boot connect timeout before opening the portal
@@ -216,7 +216,15 @@ static String camCmd(const String &c) {
   return "n/a";
 }
 
-static bool camMode(State s) { return s == ST_TRACK || s == ST_TAG; }
+static bool deckMode(State s) { return s == ST_DECK || s == ST_MANUALCAM; }
+static bool camMode(State s) { return s == ST_TRACK || s == ST_TAG || s == ST_MANUALCAM; }
+static uint32_t lastDrive = 0;
+static bool deckDriving = false;
+static void stopDeck() { Motor::flapStop(); deckDriving = false; }
+static void deckWatchdog() {
+  if (deckMode(state) && deckDriving &&
+      (millis() - lastDrive >= 750 || WiFi.status() != WL_CONNECTED)) stopDeck();
+}
 
 // Camera task / web page -> main loop (kind 1: yellow tracker's target flap rate in Hz, 0 = stop;
 //                                      kind 2: AprilTag action, see Tags::Action;
@@ -256,7 +264,7 @@ static bool enterCam(State s) {
   setCpuFrequencyMhz(240);
   WiFi.setSleep(false);
   WiFi.setTxPower(WIFI_POWER_19_5dBm);
-  bool ok = s == ST_TRACK ? Vision::begin(cfg.vision, visionTarget, camCmd)
+  bool ok = s != ST_TAG ? Vision::begin(cfg.vision, s == ST_TRACK ? visionTarget : nullptr, camCmd)
                           : Tags::begin(cfg.tag, tagAction, camCmd);
   if (ok) return true;
   WiFi.setTxPower(WIFI_POWER_11dBm);
@@ -266,7 +274,7 @@ static bool enterCam(State s) {
 }
 
 static void leaveCam(State s) {
-  if (s == ST_TRACK) Vision::end(); else Tags::end();
+  if (s != ST_TAG) Vision::end(); else Tags::end();
   Motor::flapStop();
   WiFi.setTxPower(WIFI_POWER_11dBm);
   applyWifiPs();
@@ -276,6 +284,7 @@ static void leaveCam(State s) {
 static bool setState(State s) {
   if (s == state) return true;
   if (state == ST_FLAP) Motor::flapStop();
+  if (deckMode(state)) stopDeck();
   if (camMode(state)) leaveCam(state);
   if (s == ST_FLAP) Motor::flapStart(cfg.tune);
   if (camMode(s) && !enterCam(s)) { state = ST_STANDBY; return false; }
@@ -312,7 +321,8 @@ static String statusLine() {
            WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0,
            WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "-");
   String s(b);
-  s += String(" control=") + (state == ST_TRACK ? "yellow" : state == ST_TAG ? "tag" : "udp");
+  s += String(" control=") + (state == ST_TRACK ? "yellow" : state == ST_TAG ? "tag" : state == ST_MANUALCAM ? "manualcam" : state == ST_DECK ? "deck" : "udp");
+  if (deckMode(state)) s += String(" driving=") + (deckDriving ? "1" : "0");
   s += " heap=" + String(ESP.getFreeHeap() / 1024) + "k/" + String(ESP.getMaxAllocHeap() / 1024) + "k psram=" +
        String(ESP.getFreePsram() / 1024) + "k";
   if (state == ST_TRACK) {
@@ -336,7 +346,7 @@ static String statusLine() {
 
 static void tuneChanged() {
   tuneSanitize(cfg.tune);
-  Motor::setTune(cfg.tune);
+  if (!deckMode(state)) Motor::setTune(cfg.tune);
 }
 
 // Parses one command, applies it, returns the reply text.
@@ -349,6 +359,29 @@ static String handle(String s) {
   arg.trim();
   float v = arg.toFloat();
 
+  // Explicit controller mode: no motion until a fresh, valid drive packet.
+  if (cmd == "deck" || cmd == "manualcam") {
+    if (!setState(cmd == "manualcam" ? ST_MANUALCAM : ST_DECK))
+      return "err camera/PSRAM init failed";
+    stopDeck();
+    return String("ok ") + cmd;
+  }
+  if (cmd == "drive") {
+    if (!deckMode(state)) return "err select deck or manualcam first";
+    int bias, strength; char extra;
+    if (sscanf(arg.c_str(), "%d %d %c", &bias, &strength, &extra) != 2 ||
+        bias < -100 || bias > 100 || strength < 0 || strength > 100) {
+      stopDeck();
+      return "err usage: drive <-100..100> <0..100>";
+    }
+    if (!strength) { stopDeck(); return "ok drive stopped"; }
+    Tune t = cfg.tune;
+    t.bias = bias; t.strength = strength; tuneSanitize(t);
+    lastDrive = millis();
+    deckDriving = true;
+    if (Motor::running()) Motor::setTune(t); else Motor::flapStart(t);
+    return "ok drive";
+  }
   if (cmd == "1" || cmd == "flap")                          { setState(ST_FLAP);    return "ok flap"; }
   if (cmd == "2" || cmd == "standby" || cmd == "stop")      { setState(ST_STANDBY); return "ok standby"; }
   if (cmd == "4" || cmd == "wake")                          { setState(ST_STANDBY); return "ok awake (standby)"; }
@@ -595,11 +628,14 @@ void loop() {
     return;
   }
 
+  deckWatchdog();
   uint32_t w = Motor::msToNext();
+  if (deckMode(state) && w > 50) w = 50;
   Cmd c;
   // Blocks (and lets the CPU light-sleep) until a packet arrives or the next stroke edge.
   // (idle wake-up every 10 s only to check the Wi-Fi link)
   if (xQueueReceive(q, &c, w == UINT32_MAX ? pdMS_TO_TICKS(10000) : pdMS_TO_TICKS(w)) == pdTRUE) process(c);
+  deckWatchdog();
   checkLink();
   Motor::service();
 }
