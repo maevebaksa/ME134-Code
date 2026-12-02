@@ -27,8 +27,11 @@ class RobotViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var port by mutableStateOf(prefs.getInt("port", 4210).toString())
         private set
-    var flipBias by mutableStateOf(prefs.getBoolean("flip", false))
+    var flipBias by mutableStateOf(false) // Reversal is applied once, on the fish.
         private set
+    var trim by mutableFloatStateOf(0f)
+        private set
+    private var steeringDirty = false
     var autoRefresh by mutableStateOf(prefs.getBoolean("auto", true))
         private set
 
@@ -69,13 +72,36 @@ class RobotViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------------------------------------------------------------- settings
 
-    fun updateIp(v: String) { cancelDrive(); stateJob?.cancel(); ip = v.trim(); prefs.edit().putString("ip", ip).apply() }
+    fun updateIp(v: String) { cancelDrive(); stateJob?.cancel(); steeringDirty = false; ip = v.trim(); prefs.edit().putString("ip", ip).apply() }
     fun updatePort(v: String) {
         cancelDrive(); stateJob?.cancel()
+        steeringDirty = false
         port = v.filter { it.isDigit() }.take(5)
         port.toIntOrNull()?.let { prefs.edit().putInt("port", it).apply() }
     }
-    fun updateFlip(v: Boolean) { flipBias = v; prefs.edit().putBoolean("flip", v).apply() }
+    fun updateFlip(v: Boolean) { if (busy) return; flipBias = v; steeringDirty = true }
+    fun updateTrim(v: Float) { if (busy) return; trim = v.coerceIn(-50f, 50f); steeringDirty = true }
+    fun saveSteering() {
+        if (ip.isBlank()) return
+        val correction = trim.roundToInt(); val reversed = if (flipBias) 1 else 0
+        val destination = ip; val destinationPort = portNum
+        cancelDrive(); stateJob?.cancel()
+        stateJob = viewModelScope.launch {
+            busy = true
+            try {
+                for (cmd in listOf("standby", "steering $correction $reversed", "center", "save")) {
+                    val reply = client.send(destination, destinationPort, cmd, 2500)
+                    handleReply(reply)
+                    if (reply?.startsWith("ok") != true) {
+                        addLog("Steering not saved; check connection and update S3 firmware")
+                        return@launch
+                    }
+                }
+                bias = 0f; steeringDirty = false; setState("standby")
+                addLog("Saved trim $correction and steering reversal $reversed on the fish")
+            } finally { busy = false }
+        }
+    }
     fun updateAuto(v: Boolean) { autoRefresh = v; prefs.edit().putBoolean("auto", v).apply() }
 
     // ---------------------------------------------------------------- commands
@@ -113,7 +139,7 @@ class RobotViewModel(app: Application) : AndroidViewModel(app) {
         driveJob = viewModelScope.launch {
             try {
                 while (isActive) {
-                    val turn = bias.roundToInt() * if (flipBias) -1 else 1
+                    val turn = bias.roundToInt()
                     val hz = "%.1f".format(Locale.US, frequency)
                     val reply = client.send(destination, destinationPort, "drive ${strength.roundToInt()} $hz $turn", 300)
                     if (reply?.startsWith("ok drive") != true) { addLog("Manual drive stopped: no acknowledgement"); break }
@@ -166,7 +192,7 @@ class RobotViewModel(app: Application) : AndroidViewModel(app) {
 
     fun commitBias() {
         holdSync()
-        val v = bias.roundToInt().let { if (flipBias) -it else it }
+        val v = bias.roundToInt()
         sendQuick("bias $v")
     }
     fun setBiasPreset(v: Int) { bias = v.toFloat(); commitBias() }
@@ -203,11 +229,15 @@ class RobotViewModel(app: Application) : AndroidViewModel(app) {
         if (!text.startsWith("state=")) return
         val m = RobotClient.parseStatus(text)
         status = m
+        if (!steeringDirty) {
+            m["trim"]?.toFloatOrNull()?.let { trim = it }
+            m["reverse"]?.let { flipBias = it == "1" }
+        }
         m["beacons"]?.let { beaconReadings = if (it.isBlank()) "No fresh beacons" else it }
         if (SystemClock.elapsedRealtime() > holdSyncUntil) {
             m["strength"]?.toFloatOrNull()?.let { strength = it }
             m["freq"]?.toFloatOrNull()?.let { frequency = it }
-            m["bias"]?.toFloatOrNull()?.let { bias = if (flipBias) -it else it }
+            m["bias"]?.toFloatOrNull()?.let { bias = it }
             m["mode"]?.let { ampMode = it == "amp" }
         }
         m["poll"]?.let { pollInput = it }

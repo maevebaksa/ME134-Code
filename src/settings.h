@@ -8,6 +8,8 @@ struct Tune {
   float   freq     = 2.5f; // full flap cycles per second (200ms + 200ms = 2.5 Hz)
   int8_t  bias     = 0;    // -100 (left) .. +100 (right)
   uint8_t biasMode = 0;    // 0 = shift dwell time between strokes, 1 = shift stroke strength
+  int8_t  trim = 0;        // physical straight-swimming correction, -50..50
+  bool    reverse = false; // reverse logical left/right in every mode
 };
 
 // Yellow-square tracking (track mode). The tail frequency falls linearly from fmax (square just visible,

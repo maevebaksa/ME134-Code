@@ -38,7 +38,7 @@
 enum State : uint8_t { ST_STANDBY, ST_FLAP, ST_SLEEP, ST_TRACK, ST_TAG, ST_BEACON };
 static const char *const STATE_NAME[] = {"standby", "flap", "sleep", "track", "tag", "beacon"};
 
-static const uint32_t RTC_MAGIC       = 0xF1A9BEEF;
+static const uint32_t RTC_MAGIC       = 0xF1A9BEF0; // Tune now includes trim/reverse
 static const uint32_t CONNECT_MS      = 15000;   // cold-boot connect timeout before opening the portal
 static const uint32_t POLL_CONNECT_MS = 6000;    // connect budget during a deep-sleep poll
 static const uint32_t POLL_LISTEN_MS  = 1000;    // listen window per poll
@@ -323,6 +323,7 @@ static String statusLine() {
            WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0,
            WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "-");
   String s(b);
+  s += " trim=" + String(cfg.tune.trim) + " reverse=" + String(cfg.tune.reverse ? 1 : 0);
   s += String(" control=") + (state == ST_TRACK ? "yellow" : state == ST_TAG ? "tag" : state == ST_BEACON ? "ble" : "manual");
   s += " target=" + String(targetBeacon) + " homing=" + homingStatus + " arrival=" + String(arrivalRssi, 1);
   s += " " + Beacons::status();
@@ -361,6 +362,16 @@ static String handle(String s) {
   String arg = sp < 0 ? "" : s.substring(sp + 1);
   arg.trim();
   float v = arg.toFloat();
+
+  if (cmd == "steering") {
+    int trim, reverse; char extra;
+    if (sscanf(arg.c_str(), "%d %d %c", &trim, &reverse, &extra) != 2 ||
+        trim < -50 || trim > 50 || (reverse != 0 && reverse != 1))
+      return "err usage: steering <-50..50 trim> <0|1 reverse>";
+    cfg.tune.trim = trim; cfg.tune.reverse = reverse != 0;
+    tuneChanged();
+    return "ok steering trim=" + String(cfg.tune.trim) + " reverse=" + String(reverse);
+  }
 
   // Atomic, expiring manual control: stale/missing packets cannot leave the tail running.
   if (cmd == "drive") {

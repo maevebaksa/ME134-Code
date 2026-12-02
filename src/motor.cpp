@@ -1,4 +1,5 @@
 #include "motor.h"
+#include "steering.h"
 #include <driver/gpio.h>
 
 static const int IN1 = D0;
@@ -32,7 +33,7 @@ static void startPhase() {
   float period = 1000.0f / tune.freq;
   float split  = 0.5f;                         // fraction of the period spent on stroke 0
   float scale0 = 1.0f, scale1 = 1.0f;
-  float b = tune.bias / 100.0f;                // -1 (left) .. +1 (right)
+  float b = steeringBias(tune.bias, tune.trim, tune.reverse) / 100.0f;
 
   if (tune.biasMode == 0) {
     split = constrain(0.5f - b / 2.0f, 0.05f, 0.95f);   // +bias: spend longer on stroke 1

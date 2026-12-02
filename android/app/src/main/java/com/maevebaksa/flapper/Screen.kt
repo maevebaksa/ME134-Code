@@ -82,6 +82,7 @@ fun FlapperScreen(vm: RobotViewModel) {
             StateCard(vm)
             SteeringCard(vm)
             TuningCard(vm)
+            SteeringSetupCard(vm)
             SetupCard(vm)
             LogCard(vm)
             Spacer(Modifier.height(16.dp))
@@ -327,6 +328,22 @@ private fun LabeledSlider(label: String, value: String, slider: @Composable () -
 // ------------------------------------------------------------------ setup
 
 @Composable
+private fun SteeringSetupCard(vm: RobotViewModel) {
+    SectionCard("Straight-swimming trim") {
+        Text("Check left/right first, then adjust trim in small steps with steering centered. Balances the tail strokes in every mode.", style = MaterialTheme.typography.bodySmall)
+        SwitchRow("Reverse left / right", "Applied on the fish when saved below", vm.flipBias, vm::updateFlip)
+        LabeledSlider("Neutral trim", "${vm.trim.roundToInt()}") {
+            Slider(value = vm.trim, onValueChange = vm::updateTrim, valueRange = -50f..50f, steps = 99, enabled = !vm.busy)
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Button(onClick = vm::saveSteering, enabled = !vm.busy) { Text("Apply & save") }
+            OutlinedButton(onClick = { vm.updateTrim(0f) }, enabled = !vm.busy) { Text("Zero trim") }
+        }
+        Text("Applying stops swimming, centers steering and saves on the fish. New S3 firmware required.", style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+@Composable
 private fun SetupCard(vm: RobotViewModel) {
     var open by rememberSaveable { mutableStateOf(false) }
     var confirmPortal by remember { mutableStateOf(false) }
@@ -354,7 +371,6 @@ private fun SetupCard(vm: RobotViewModel) {
                 value = vm.port, onValueChange = vm::updatePort, label = { Text("UDP port") }, singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth()
             )
-            SwitchRow("Flip left / right", "Use if the robot steers the wrong way", vm.flipBias, vm::updateFlip)
             SwitchRow("Auto-refresh status", "Checks the robot every 4 s while the app is open", vm.autoRefresh, vm::updateAuto)
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                 Button(onClick = vm::saveToRobot, Modifier.weight(1f)) { Text("Save tuning") }

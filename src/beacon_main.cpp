@@ -1,4 +1,4 @@
-// ESP32-C6 BLE positioning/homing anchor. Wi-Fi is configuration/telemetry only.
+// ESP32-C6 / ESP32-WROOM-32E BLE anchor. Wi-Fi is configuration/telemetry only.
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WiFiUdp.h>
@@ -12,6 +12,11 @@ static WebServer web(80);
 static WiFiUDP udp;
 static uint8_t id = 1;
 static int8_t tx = -12;
+#if CONFIG_IDF_TARGET_ESP32
+static constexpr int TX_MIN = -12, TX_MAX = 9;
+#else
+static constexpr int TX_MIN = -24, TX_MAX = 20;
+#endif
 static bool ap = false, connected = false;
 static uint32_t attemptAt = 0;
 static int nextNet = 0;
@@ -34,6 +39,7 @@ static void advertise() {
 }
 static String status() {
   return "device=beacon id=" + String(id) + " tx=" + String(tx) +
+    " tx_actual=" + String(NimBLEDevice::getPower(NimBLETxPowerType::Advertise)) +
     " ip=" + WiFi.localIP().toString() + " rssi=" + String(WiFi.RSSI());
 }
 static void openAP() {
@@ -48,7 +54,7 @@ static const char PAGE[] PROGMEM = R"HTML(<!doctype html><meta name=viewport con
 <title>Fish beacon setup</title><style>body{font:20px system-ui;max-width:32rem;margin:2rem auto}input,button{font:inherit;padding:8px;margin:6px}label{display:block}</style>
 <h1>Fish beacon</h1><p>Give each beacon a unique ID (1–16). Wi-Fi uses DHCP to avoid IP collisions with the fish.</p>
 <form method=post action=/configure><label>Beacon ID <input name=id type=number min=1 max=16 required></label>
-<label>BLE power (dBm) <input name=tx type=number min=-24 max=20 value=-12 required></label>
+<label>BLE power (dBm) <input name=tx type=number min=%TX_MIN% max=%TX_MAX% value=-12 required></label>
 <button>Save beacon</button></form><h2>Wi-Fi</h2><p>Leave this form alone to keep the shared firmware networks.</p>
 <form method=post action=/wifi><label>SSID <input name=ssid maxlength=32 required></label>
 <label>Password <input name=pass type=password maxlength=64></label><button>Save network and restart</button></form>
@@ -59,12 +65,15 @@ void setup() {
   settingsLoad(cfg);
   Preferences p; p.begin("beacon", true);
   id = constrain(p.getUChar("id", 1), 1, 16);
-  tx = constrain(p.getChar("tx", -12), -24, 20); p.end();
+  tx = constrain(p.getChar("tx", -12), TX_MIN, TX_MAX); p.end();
   NimBLEDevice::init("FishBeacon");
   advertise();
   count = networkList(cfg, networks, true);
   WiFi.persistent(false); WiFi.mode(WIFI_STA); WiFi.setAutoReconnect(true);
-  web.on("/", [] { web.send(200, "text/html", PAGE); });
+  web.on("/", [] {
+    String page(PAGE); page.replace("%TX_MIN%", String(TX_MIN)); page.replace("%TX_MAX%", String(TX_MAX));
+    web.send(200, "text/html", page);
+  });
   web.on("/status", [] { web.send(200, "text/plain", status()); });
   web.on("/scan", [] {
     String s;
@@ -74,7 +83,7 @@ void setup() {
   });
   web.on("/configure", HTTP_POST, [] {
     int newId = web.arg("id").toInt(), newTx = web.arg("tx").toInt();
-    if (!web.hasArg("id") || !web.hasArg("tx") || newId < 1 || newId > 16 || newTx < -24 || newTx > 20) {
+    if (!web.hasArg("id") || !web.hasArg("tx") || newId < 1 || newId > 16 || newTx < TX_MIN || newTx > TX_MAX) {
       web.send(400, "text/plain", "Invalid ID or power"); return;
     }
     id = newId; tx = newTx;

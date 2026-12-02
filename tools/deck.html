@@ -5,12 +5,17 @@
 </style></head><body>
 <header><div><h1>Flapper control</h1><span id="connection">Not connected</span></div><button class="stop" id="stop">STOP · B / Space</button></header>
 <section><div class="row"><label>Robot IP <input id="ip" placeholder="192.168.0.110"></label><label>UDP port <input id="port" type="number" min="1024" max="65535" value="4210"></label><button id="connect">Connect</button><button id="find">Find robots</button><select id="robots" aria-label="Discovered robots"><option>Select a discovered robot</option></select></div><p class="hint">Keep this page focused. Steam Input: Gamepad layout. Hold A to swim, left stick to steer; B stops. Touch controls also work.</p></section>
-<section><h2>Control mode</h2><div class="row"><button data-cmd="manual">Manual</button><button data-cmd="tag">AprilTag</button><button data-cmd="yellow">Yellow square</button><button data-cmd="ble">BLE beacons</button></div></section><div class="grid"><section><h2>Swim</h2><label>Strength <output id="strengthValue">45</output>%<input id="strength" type="range" min="0" max="100" value="45"></label><label>Frequency <output id="freqValue">2.5</output> Hz<input id="freq" type="range" min=".2" max="20" step=".1" value="2.5"></label><label>Steering <output id="biasValue">0</output><input id="bias" type="range" min="-100" max="100" value="0"></label><div class="row"><button class="go" id="hold">Hold to swim</button><button id="center">Center</button><label><input id="flip" type="checkbox"> Reverse steering</label><select id="mode"><option value="time">Stroke time bias</option><option value="amp">Stroke strength bias</option></select></div><div class="row"><button data-cmd="wake" id="wake">Wake (retry)</button><button data-cmd="sleep">Sleep</button><button data-cmd="save">Save tuning</button></div></section>
+<section><h2>Control mode</h2><div class="row"><button data-cmd="manual">Manual</button><button data-cmd="tag">AprilTag</button><button data-cmd="yellow">Yellow square</button><button data-cmd="ble">BLE beacons</button></div></section><div class="grid"><section><h2>Swim</h2><label>Strength <output id="strengthValue">45</output>%<input id="strength" type="range" min="0" max="100" value="45"></label><label>Frequency <output id="freqValue">2.5</output> Hz<input id="freq" type="range" min=".2" max="20" step=".1" value="2.5"></label><label>Steering <output id="biasValue">0</output><input id="bias" type="range" min="-100" max="100" value="0"></label><div class="row"><button class="go" id="hold">Hold to swim</button><button id="center">Center</button><select id="mode"><option value="time">Stroke time bias</option><option value="amp">Stroke strength bias</option></select></div><div class="row"><button data-cmd="wake" id="wake">Wake (retry)</button><button data-cmd="sleep">Sleep</button><button data-cmd="save">Save tuning</button></div></section>
 <section><h2>Robot telemetry</h2><div id="status">Connect to read status.</div><div class="row"><button id="video">Open camera controls / video</button><button data-cmd="portal">Wi-Fi setup</button><button data-cmd="reboot">Reboot</button></div><label>Sleep poll interval (seconds) <input id="poll" type="number" min="1" max="3600" value="10"><button id="setpoll">Apply</button></label><p class="hint">Video is available in Yellow / AprilTag modes. Entering manual or beacon mode switches the camera off.</p></section>
 <section class="wide"><h2>Pool & positioning beacons</h2><div class="row"><label>Pool width (m) <input id="width" type="number" min=".1" step=".1"></label><label>Pool height (m) <input id="height" type="number" min=".1" step=".1"></label><button id="addBeacon">Add beacon</button><button id="savePool">Save pool & positions</button><button id="scan">Scan BLE beacons</button><button id="findBeacons">Find beacon Wi-Fi pages</button></div><p class="hint">Coordinates in metres: (0,0) is the top-left; x increases right, y increases down. Set each board's ID on its Wi-Fi page. Pool settings stay on this Steam Deck.</p>
 <table><thead><tr><th>ID</th><th>X (m)</th><th>Y (m)</th><th>RSSI at 1 m</th><th>Path exponent</th><th></th></tr></thead><tbody id="anchors"></tbody></table>
 <div class="row"><label>Destination <select id="target"></select></label><label>Arrival RSSI (dBm) <input id="arrival" type="number" min="-100" max="-20" value="-45"></label><button class="go" id="home">Swim toward beacon</button><button id="cancel">Cancel homing</button></div><p class="hint">Experimental signal-strength homing; no measured heading or collision avoidance. The pool map does not enforce a physical boundary. Calibrate arrival RSSI at your desired stopping distance. At least 3 non-collinear beacons are needed for a rough XY estimate.</p><canvas id="map" width="1000" height="360"></canvas><p id="position">Fish position unknown.</p><div id="beaconLinks"></div></section>
 <section><h2>Advanced commands</h2><p class="hint">Full firmware command access, including camera calibration, tag mapping, boot mode and power settings. Send “save” to persist supported tuning.</p><form id="commandForm" class="row"><input id="command" maxlength="63" placeholder="tagmap 1 2 3 4" aria-label="Firmware command"><button>Send</button></form><details><summary>Command reference</summary><p>boot udp|yellow|tag · ps 0|1|2 · mode time|amp · fmax/fmin Hz · min/slowarea/stoparea % · tagsize cm · calibtag cm · intrinsics fx fy cx cy · tagmap flap right left stop · tagturn bias · taghold ms · tagdecimate N · tagflip 0|1 · status · selftest · save</p></details></section><section><h2>Command log</h2><div id="log"></div></section></div>
+<section><h2>Straight-swimming trim</h2>
+<p class="hint">First check that left/right commands turn the correct way. Reverse them if needed. Then test with steering centered and adjust trim in small steps until the fish swims straight. Trim compensates for tail asymmetry.</p>
+<label>Neutral trim <output id="trimValue">0</output><input id="trim" type="range" min="-50" max="50" step="1" value="0"></label>
+<div class="row"><label><input id="flip" type="checkbox"> Reverse left / right on the fish</label><button id="saveSteering">Apply & save steering</button><button id="resetTrim">Set trim to zero</button></div>
+<p id="steeringStatus" role="status">Read from the fish when connected. Applying stops swimming and centers the steering command. Settings affect Manual, AprilTag, Yellow and BLE modes and persist on the fish.</p></section>
 <section><h2>Beacon calibration</h2>
 <p class="hint">Save the pool layout first. Select a beacon, hold the fish still at a measured antenna-to-antenna distance, then capture. Repeat at 3 or more distances if possible (at least 2, with the farthest at least twice the nearest). Keep antennas at their normal operating height and orientation. Each capture takes about 8–16 seconds, including settling. Calibration stops swimming and uses BLE mode.</p>
 <div class="row"><label>Beacon <select id="calBeacon"></select></label><label>Measured distance (m) <input id="calDistance" type="number" min=".15" max="100" step=".05" value=".3"></label><button id="calCapture">Capture stationary readings</button><button id="calApply">Fit & save calibration</button><button id="calClear">Clear captures for beacon</button></div>
@@ -24,6 +29,12 @@ let sleeping=false, connected=false, endpoint=null, holding=false, gameHolding=f
 let layoutDirty=false, layout=null, estimate=null, lastReply=0, lastDrive=0, wasDriving=false, wakeToken=0, previousButtons=[], inhibit=false;
 let epoch=0, commandChain=Promise.resolve();
 let calibrating=false, calibrationToken=0, calibrationPoints={};
+let steeringDirty=false;
+function readSteering(reply){
+ if(steeringDirty)return;
+ const trim=reply.match(/(?:^|\s)trim=(-?\d+)/),reverse=reply.match(/(?:^|\s)reverse=([01])/);
+ if(trim&&reverse){$('trim').value=trim[1];$('trimValue').textContent=trim[1];$('flip').checked=reverse[1]==='1'}
+}
 $('ip').value=localStorage.getItem('flapper.ip')||'';
 $('port').value=localStorage.getItem('flapper.port')||4210;
 function log(text){$('log').textContent=(new Date().toLocaleTimeString()+' '+text+'\n'+$('log').textContent).slice(0,6000)}
@@ -42,8 +53,10 @@ $('connect').onclick=async()=>{
  calibrationPoints={};renderCalibration();
  if(endpoint)await stop();
  endpoint={ip:$('ip').value.trim(),port:Number($('port').value)};connected=false;
+ steeringDirty=false;
  const r=await safe('status');if(!r)return;
  if(!r.reply.startsWith('state=')){log('Selected device is not a fish');endpoint=null;return}
+ readSteering(r.reply);
  connected=true;localStorage.setItem('flapper.ip',endpoint.ip);localStorage.setItem('flapper.port',endpoint.port);$('status').textContent=r.reply;log('Connected; motion requires an explicit command');
 };
 $('find').onclick=async()=>{try{const found=await api('discover',{port:Number($('port').value)});$('robots').replaceChildren(new Option('Select a robot',''));for(const r of found)$('robots').add(new Option(r.ip,r.ip));log(found.length+' robot(s) found')}catch(e){log(e.message)}};
@@ -95,7 +108,7 @@ $('scan').onclick=async()=>{if(calibrating)return;await stop();if(await safe('bl
 $('home').onclick=async()=>{if(calibrating)return;const target=Number($('target').value);try{await savePool();$('target').value=target;await stop();const r=await safe('arrival '+$('arrival').value);if(r){scanning=true;await safe('beacon '+target)}}catch(e){log(e.message)}};
 $('findBeacons').onclick=async()=>{try{const found=await api('discover',{port:4211});$('beaconLinks').replaceChildren();for(const b of found){const a=document.createElement('a');a.href='http://'+b.ip+'/';a.target='_blank';a.rel='noopener';a.textContent=b.status;const p=document.createElement('p');p.append(a);$('beaconLinks').append(p)}log(found.length+' Wi-Fi beacon(s) found')}catch(e){log(e.message)}};
 async function poll(){if(!connected||sleeping||pollBusy||document.hidden||driveBusy)return;pollBusy=true;try{
- const r=await send('status',true);$('status').textContent=r.reply;const mode=(r.reply.match(/control=(\w+)/)||[])[1];for(const b of document.querySelectorAll('[data-cmd]')){b.setAttribute('aria-pressed',String(b.dataset.cmd===mode))}
+ const r=await send('status',true);readSteering(r.reply);$('status').textContent=r.reply;const mode=(r.reply.match(/control=(\w+)/)||[])[1];for(const b of document.querySelectorAll('[data-cmd]')){b.setAttribute('aria-pressed',String(b.dataset.cmd===mode))}
  estimate=layoutDirty?null:r.position||null;if(layoutDirty)$('position').textContent='Save changed pool settings to update the position estimate.';if(estimate)$('position').textContent=estimate.valid?'ROUGH RSSI estimate: x='+estimate.x.toFixed(2)+' m, y='+estimate.y.toFixed(2)+' m; range-fit residual '+estimate.residual.toFixed(2)+' m (not an accuracy guarantee).':estimate.reason;draw();
  }catch(e){estimate=null;draw();$('position').textContent='Fish position unknown — no fresh telemetry';$('connection').textContent='No reply: '+e.message}finally{pollBusy=false}}
 setInterval(poll,1000);
@@ -106,9 +119,9 @@ function frame(now){
   if(gameHolding){let axis=gp.axes[0]||0;bias=Math.abs(axis)<.15?0:Math.round(axis*100)}previousButtons=gp.buttons.map(b=>b.pressed);
  }else{if(gameHolding)stop();gameHolding=false;previousButtons=[]}
  const driving=connected&&!calibrating&&!document.hidden&&document.hasFocus()&&(holding||gameHolding);
- if(driving&&!driveBusy&&now-lastDrive>=120){driveBusy=true;lastDrive=now;const current=epoch;const sign=$('flip').checked?-1:1;
+ if(driving&&!driveBusy&&now-lastDrive>=120){driveBusy=true;lastDrive=now;const current=epoch;
   // A single outstanding request prevents queued motion after release.
-  send('drive '+$('strength').value+' '+$('freq').value+' '+bias*sign,true).catch(e=>{log(e.message);if(current===epoch)stop()}).finally(()=>{driveBusy=false});
+  send('drive '+$('strength').value+' '+$('freq').value+' '+bias,true).catch(e=>{log(e.message);if(current===epoch)stop()}).finally(()=>{driveBusy=false});
  }
  if(wasDriving&&!driving)stop();wasDriving=driving;
  if(connected)$('connection').textContent=(now-lastReply<2500?'Connected · ':'No recent reply · ')+(gp?'Gamepad ready':'Touch / mouse controls');
@@ -124,10 +137,26 @@ function renderCalibration(){
 }
 function setCalibrationBusy(value){
  calibrating=value;
- for(const id of ['calCapture','calApply','calClear','calBeacon','calDistance','width','height','addBeacon','savePool','connect'])$(id).disabled=value;
+ for(const id of ['calCapture','calApply','calClear','calBeacon','calDistance','width','height','addBeacon','savePool','connect','trim','flip','saveSteering','resetTrim'])$(id).disabled=value;
  for(const input of document.querySelectorAll('#anchors input, #anchors button'))input.disabled=value;
 }
 $('calBeacon').onchange=renderCalibration;
+$('trim').oninput=()=>{steeringDirty=true;$('trimValue').textContent=$('trim').value};
+$('flip').onchange=()=>{steeringDirty=true};
+$('resetTrim').onclick=()=>{if(calibrating)return;$('trim').value=0;$('trimValue').textContent=0;steeringDirty=true;$('steeringStatus').textContent='Trim set to zero locally; select Apply & save steering.'};
+$('saveSteering').onclick=async()=>{
+ if(calibrating)return;
+ if(!connected){$('steeringStatus').textContent='Connect to the fish first.';return}
+ const trim=Number($('trim').value),reverse=$('flip').checked?1:0;
+ if(!Number.isInteger(trim)||trim< -50||trim>50)return;
+ setCalibrationBusy(true);
+ try{
+  if(!await stop())throw Error('Could not confirm the fish stopped');
+  await send('steering '+trim+' '+reverse);await send('center');await send('save');
+  $('bias').value=0;$('biasValue').textContent=0;steeringDirty=false;
+  $('steeringStatus').textContent='Saved on the fish: trim '+trim+', reversed left/right '+(reverse?'on':'off')+'. Hold to swim at low strength and test.';
+ }catch(e){$('steeringStatus').textContent='Not saved: '+e.message+' (new S3 firmware required).'}finally{setCalibrationBusy(false);inhibit=true}
+};
 $('calClear').onclick=()=>{if(calibrating)return;delete calibrationPoints[$('calBeacon').value];renderCalibration()};
 $('calCapture').onclick=async()=>{
  if(calibrating)return;

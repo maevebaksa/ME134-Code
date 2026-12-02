@@ -20,20 +20,22 @@ From the repository root:
 
 ```sh
 pio run -e xiao_esp32s3 -t upload
-# Your Seeed XIAO ESP32-C6 beacons:
+# Your replacement ESP32-WROOM-32E positioning beacons:
+pio run -e esp32_wroom32e_beacon -t upload
+# The earlier Seeed XIAO ESP32-C6 beacons remain supported:
 pio run -e xiao_esp32c6_beacon -t upload
 ```
 
 Specify `--upload-port` if more than one board is plugged in. The S3 build retains
-the existing D0/D1/D9 motor wiring. The C6 builds do not compile motor or camera code.
-Choose the build matching your actual C6 board; no hardware has been flashed by this change.
-The XIAO-C6 target uses the 4 MB `min_spiffs` partition layout: two 1.875 MB app
+the existing D0/D1/D9 motor wiring. Beacon builds do not compile motor or camera code.
+Choose the build matching your actual beacon board; no hardware has been flashed by this change.
+The XIAO-C6 and WROOM-32E targets use the 4 MB `min_spiffs` partition layout: two 1.875 MB app
 slots, so the combined Wi-Fi/BLE firmware fits. Flash through PlatformIO over USB
 to install the matching partition table as well as the application.
 
 ## Shared Wi-Fi information
 
-Both targets read `src/secrets.h` when present, using the existing `KNOWN_NETWORKS`
+Fish and beacon targets read `src/secrets.h` when present, using the existing `KNOWN_NETWORKS`
 format in `src/secrets.example.h`. The file stays git-ignored. `DEFAULT_WIFI_SSID`
 and `DEFAULT_WIFI_PASS` are also supported. They then try the saved setup network
 if its SSID is not already in the shared list. With no saved SSID, they use the
@@ -42,8 +44,22 @@ existing network defaults from `src/settings.h`.
 No ignored `secrets.h` was included in the GitHub checkout. Network credentials
 stored only in an already-flashed fish's NVS cannot be recovered from GitHub.
 Put any additional networks in the shared secrets file before building both targets.
-The C6 always uses DHCP, even if the shared list gives the fish a static IP; multiple
+Beacons always use DHCP, even if the shared list gives the fish a static IP; multiple
 boards must not claim the same address.
+
+The WROOM-32E beacon target uses `esp32dev`, a 4 MB flash layout and USB-to-UART
+uploading. It needs no PSRAM, camera, or GPIO wiring beyond the development board's
+normal power/USB connection. It does not use the C6 native USB flags. Select the
+USB serial port with `--upload-port` if needed; on development boards without
+automatic download reset, hold BOOT during the start of upload. This target is for
+a WROOM-32E module mounted on a development board, not a bare module wired directly
+to USB. Larger-flash modules can use this same 4 MB layout.
+
+WROOM beacon BLE power is limited to -12 through +9 dBm; use 3 dB steps. `/status`
+also reports `tx_actual`, the radio's applied advertising power. After replacing
+C6 boards, give each WROOM beacon its previous unique ID and **repeat RSSI
+calibration**: different antennas and radios change signal-to-distance readings.
+The Wi-Fi setup page, shared networks, discovery port and BLE protocol are the same.
 
 Each beacon broadcasts BLE even while Wi-Fi is unavailable. After unsuccessful
 connection attempts it opens `FishBeacon-<id>-<chip suffix>`, password `flapper1234`,
@@ -87,6 +103,32 @@ Touch/mouse controls work without a gamepad. Steam+X opens the Deck's keyboard.
 The Android app has the same four modes, BLE selection/arrival threshold/telemetry,
 and continuously refreshed manual drive with the same firmware timeout. Manual
 drive stops when the app goes into the background. Pool editing is on the Deck.
+
+## Straight-swimming trim and reversed steering
+
+Update the S3 fish firmware and the Deck controller (or Android app 1.2). Open
+**Straight-swimming trim**. Left/right reversal is now saved on the fish and applies
+in every mode; clients send logical turns without also reversing them locally.
+Update older clients that still have a local flip setting to avoid double reversal.
+
+1. Start with trim zero and low strength. Check left and right turns. If they are
+   reversed, enable **Reverse left / right** and select **Apply & save steering**.
+2. Center the steering command, swim briefly, then stop. If the fish curves, adjust
+   trim by a small amount (for example 2–5), apply/save, and test again.
+3. Repeat until the fish swims as straight as practical at your chosen frequency
+   and strength. Retest after changing stroke bias mode, tail hardware or tuning.
+
+Applying stops motion, centers the logical steering command and saves to the
+fish's flash. Resume with Hold to swim / Android manual control. **Set trim to zero**
+only changes the form until applied. Trim ranges from -50 to +50. The motor applies
+`trim + (reversed ? -command : command)`, limited to -100 through +100, in Manual,
+Yellow, AprilTag and BLE modes. Trim is a physical neutral correction: reversing
+turns does not reverse the trim. It does not estimate heading or guarantee a straight
+path in currents, and does not add backward swimming.
+
+Protocol: `steering <trim -50..50> <reverse 0|1>` updates both values atomically;
+`save` persists them. `status` reports `trim` and `reverse`. Older saved firmware
+settings default to zero trim and normal steering.
 
 ## Pool and beacon coordinates
 
@@ -173,7 +215,9 @@ python -m unittest discover -s tests -v
 node tests/test_deck_controls.cjs
 g++ -std=c++17 -O2 tests/test_square.cpp -o tests/test_square
 ./tests/test_square
-pio run -e xiao_esp32s3 -e xiao_esp32c6_beacon
+g++ -std=c++17 -O2 tests/test_steering.cpp -o tests/test_steering
+./tests/test_steering
+pio run -e xiao_esp32s3 -e esp32_wroom32e_beacon -e xiao_esp32c6_beacon
 cd android
 ./gradlew assembleDebug
 ```

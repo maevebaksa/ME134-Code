@@ -6,6 +6,7 @@ void tuneSanitize(Tune &t) {
   t.freq     = constrain(t.freq, 0.2f, 20.0f);
   t.bias     = constrain((int)t.bias, -100, 100);
   t.biasMode = t.biasMode ? 1 : 0;
+  t.trim = constrain((int)t.trim, -50, 50);
 }
 
 void visionSanitize(VisionCfg &v) {
@@ -43,6 +44,8 @@ void settingsLoad(Config &c) {
   c.tune.freq     = p.getFloat("freq", 2.5f);
   c.tune.bias     = p.getChar("bias", 0);
   c.tune.biasMode = p.getUChar("bmode", 0);
+  c.tune.trim = p.getChar("trim", 0);
+  c.tune.reverse = p.getBool("reverse", false);
   tuneSanitize(c.tune);
   c.vision.fmax     = p.getFloat("vfmax", c.vision.fmax);
   c.vision.fmin     = p.getFloat("vfmin", c.vision.fmin);
@@ -94,6 +97,8 @@ void settingsSave(const Config &c) {
   p.putFloat("freq", c.tune.freq);
   p.putChar("bias", c.tune.bias);
   p.putUChar("bmode", c.tune.biasMode);
+  p.putChar("trim", c.tune.trim);
+  p.putBool("reverse", c.tune.reverse);
   p.putFloat("vfmax", c.vision.fmax);
   p.putFloat("vfmin", c.vision.fmin);
   p.putFloat("vstop", c.vision.stopPct);
