@@ -83,6 +83,14 @@ or SteamOS changes are required. Keep the server terminal running. The bridge bi
 only to loopback, and sends commands to the explicitly selected fish over UDP.
 Allow UDP 4210 and 4211 on your local network if a firewall blocks discovery.
 
+The Material-style interface has four tabs: **Drive** (manual controls, mode
+selection and pool map), **Pool** (dimensions, anchors and calibration), **Tune**
+(straight-swimming trim and tail settings), and **System** (connection and
+diagnostics). Start in System to connect, then switch to Drive. STOP stays visible
+on every tab. Leaving Drive stops manual swimming; gamepad swimming is disabled
+on the other tabs. Autonomous modes continue until you stop them. Keyboard users
+can change tabs with Left/Right or Home/End while a tab has focus.
+
 For gamepad input, add the browser as a non-Steam game, open the local controller
 page in it, and choose Steam Input's **Gamepad** template. Keep the bridge running
 on the same Deck. Browser/gamepad support still needs verification on the physical

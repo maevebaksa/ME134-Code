@@ -6,7 +6,7 @@ const html = fs.readFileSync('tools/deck.html', 'utf8');
 const calls = [], events = {}, elements = {};
 function element() {
   return {value:'', checked:false, textContent:'', dataset:{}, disabled:false,
-    addEventListener(name,fn){this[name]=fn}, setAttribute(){}, append(){},
+    attributes:{},focus(){},addEventListener(name,fn){this[name]=fn}, setAttribute(name,value){this.attributes[name]=value}, append(){},
     replaceChildren(){}, add(option){if(!this.value)this.value=option.value}, setPointerCapture(){},
     getContext(){return new Proxy({}, {get:()=>()=>{}})}};
 }
@@ -76,7 +76,24 @@ const settle=()=>new Promise(resolve=>setImmediate(resolve));
   gamepad.buttons[0].pressed=false;frame(6000);gamepad.buttons[0].pressed=true;frame(6200);await settle();
   assert.equal(calls.at(-1),'drive 45 2.5 50','Do not double-invert steering in the client');
   gamepad.buttons[0].pressed=false;frame(6400);await settle();
+  gamepad.buttons[0].pressed=true;frame(6600);await settle();
+  await elements.navPool.onclick();await settle();
+  assert.equal(calls.at(-1),'standby','Leaving Drive must stop manual swimming');
+  assert.equal(elements.panelDrive.hidden,true);assert.equal(elements.panelPool.hidden,false);
+  assert.equal(elements.navPool.attributes['aria-selected'],'true');
+  assert.equal(elements.navDrive.tabIndex,-1);
+  gamepad.buttons[0].pressed=false;frame(6800);gamepad.buttons[0].pressed=true;frame(7000);await settle();
+  assert.equal(calls.at(-1),'standby','No hidden gamepad drive on Pool tab');
+  elements.navDrive.onclick();frame(7200);await settle();
+  assert.equal(calls.at(-1),'standby','Returning with held A must not restart swimming');
+  gamepad.buttons[0].pressed=false;frame(7400);gamepad.buttons[0].pressed=true;frame(7600);await settle();
+  assert.equal(calls.at(-1),'drive 45 2.5 50');
+  elements.navDrive.onkeydown({key:'End',preventDefault(){}});await settle();
+  assert.equal(elements.panelSystem.hidden,false);assert.equal(calls.at(-1),'standby');
+  elements.navSystem.onkeydown({key:'Home',preventDefault(){}});
+  assert.equal(elements.panelDrive.hidden,false);
   console.log('Gamepad drive/release, mode transition, camera focus, disconnect and sleep/wake checks passed');
   console.log('Calibration capture, motion inhibition, cancellation and saved fit checks passed');
   console.log('Saved trim/reversal, status sync and no double inversion checks passed');
+  console.log('Tab visibility, keyboard navigation and manual-drive stop/inhibition checks passed');
 })().catch(error=>{console.error(error);process.exitCode=1});
