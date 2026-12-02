@@ -2,6 +2,7 @@
 """Flapper control station for SteamOS/Linux. SDL gamepad + existing UDP/MJPEG protocol."""
 import argparse
 import io
+import http.client
 import ipaddress
 import json
 import os
@@ -81,7 +82,7 @@ class Video:
                             buf = buf[b+2:]
                         if len(buf) > 512*1024:
                             buf = b""
-            except (OSError, ValueError):
+            except (OSError, ValueError, http.client.HTTPException):
                 pass
             self.closed.wait(.5)
 
@@ -93,7 +94,7 @@ class Video:
                     if isinstance(value, dict):
                         self.status = value
                         self.status_at = time.monotonic()
-            except (OSError, ValueError):
+            except (OSError, ValueError, http.client.HTTPException):
                 pass
             self.closed.wait(.3)
 
@@ -252,10 +253,10 @@ class Station:
                         pass
                 if self.pending and (self.status.get("control") == self.pending or
                                      self.status.get("state") == self.pending):
-                    self.armed = self.pending in MODES
+                    self.armed = self.pending in MODES and self.status.get('armed') == '1'
                     self.pending = None
                     self.must_release = True
-                if self.status.get("control") not in MODES:
+                if self.status.get("control") not in MODES or self.status.get("armed") != "1":
                     self.armed = False
                 if self.wake_until and self.status.get("state") != "sleep":
                     self.wake_until = 0
@@ -264,6 +265,9 @@ class Station:
             elif msg.startswith("ok sleep"):
                 self.pending = None
                 self.armed = False
+            elif msg.startswith("err controller disarmed"):
+                self.armed = False
+                self.must_release = True
             if not msg.startswith(("state=", "ok drive")):
                 self.note("< "+msg[:130])
 
