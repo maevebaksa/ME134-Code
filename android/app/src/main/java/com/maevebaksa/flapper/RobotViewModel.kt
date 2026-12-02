@@ -41,6 +41,15 @@ class RobotViewModel(app: Application) : AndroidViewModel(app) {
     var finding by mutableStateOf(false)
         private set
     var pollInput by mutableStateOf("10")
+    var beaconId by mutableStateOf(prefs.getString("beaconId", "1") ?: "1")
+    var arrivalInput by mutableStateOf(prefs.getString("arrival", "-45") ?: "-45")
+    var beaconReadings by mutableStateOf("No BLE measurements yet")
+        private set
+    var driving by mutableStateOf(false)
+        private set
+    private var driveJob: Job? = null
+    private var driveGeneration = 0
+    private fun cancelDrive() { ++driveGeneration; driveJob?.cancel(); driving = false }
 
     // Tuning, shown on sliders. Synced from the robot unless the user just touched them.
     var strength by mutableFloatStateOf(45f)
@@ -60,8 +69,9 @@ class RobotViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------------------------------------------------------------- settings
 
-    fun updateIp(v: String) { ip = v.trim(); prefs.edit().putString("ip", ip).apply() }
+    fun updateIp(v: String) { cancelDrive(); stateJob?.cancel(); ip = v.trim(); prefs.edit().putString("ip", ip).apply() }
     fun updatePort(v: String) {
+        cancelDrive(); stateJob?.cancel()
         port = v.filter { it.isDigit() }.take(5)
         port.toIntOrNull()?.let { prefs.edit().putInt("port", it).apply() }
     }
@@ -73,7 +83,9 @@ class RobotViewModel(app: Application) : AndroidViewModel(app) {
     /** Flap / Standby / Sleep / Wake. Retries for a while so a deep-sleeping robot can be caught. */
     fun sendState(cmd: String) {
         if (ip.isBlank()) { addLog("Enter the robot's IP or tap Find robot"); return }
+        cancelDrive(); busy = false
         stateJob?.cancel()
+        if (cmd == "flap") { startDriving(); return }
         stateJob = viewModelScope.launch {
             busy = true
             addLog("> $cmd")
@@ -84,12 +96,58 @@ class RobotViewModel(app: Application) : AndroidViewModel(app) {
             when {
                 r?.startsWith("ok yellow") == true || r?.startsWith("ok track") == true -> setState("track")
                 r?.startsWith("ok tag") == true -> setState("tag")
+                r?.startsWith("ok BLE") == true || r?.startsWith("ok beacon") == true -> setState("beacon")
                 r?.startsWith("ok UDP") == true -> setState("standby")
                 r?.startsWith("ok flap") == true -> setState("flap")
                 r?.startsWith("ok standby") == true || r?.startsWith("ok awake") == true -> setState("standby")
                 r?.startsWith("ok sleep") == true -> setState("sleep")
             }
             if (r != null && robotState != "sleep") refresh(silent = true)
+        }
+    }
+
+    private fun startDriving() {
+        val destination = ip; val destinationPort = portNum
+        val generation = driveGeneration
+        driving = true
+        driveJob = viewModelScope.launch {
+            try {
+                while (isActive) {
+                    val turn = bias.roundToInt() * if (flipBias) -1 else 1
+                    val hz = "%.1f".format(Locale.US, frequency)
+                    val reply = client.send(destination, destinationPort, "drive ${strength.roundToInt()} $hz $turn", 300)
+                    if (reply?.startsWith("ok drive") != true) { addLog("Manual drive stopped: no acknowledgement"); break }
+                    setState("flap")
+                    delay(100)
+                }
+            } finally { if (generation == driveGeneration) driving = false }
+        }
+    }
+
+    fun followBeacon() {
+        val id = beaconId.toIntOrNull()
+        val threshold = arrivalInput.toIntOrNull()
+        if (id == null || id !in 1..16 || threshold == null || threshold !in -100..-20) {
+            addLog("Use beacon ID 1–16 and arrival RSSI -100 to -20 dBm"); return
+        }
+        cancelDrive(); stateJob?.cancel()
+        prefs.edit().putString("beaconId", beaconId).putString("arrival", arrivalInput).apply()
+        stateJob = viewModelScope.launch {
+            val reply = client.send(ip, portNum, "arrival $threshold", 1000)
+            handleReply(reply)
+            if (reply?.startsWith("ok") == true) {
+                val follow = client.send(ip, portNum, "beacon $id", 1000)
+                handleReply(follow)
+                if (follow?.startsWith("ok") == true) setState("beacon")
+            }
+        }
+    }
+
+    fun scanBeacons() {
+        viewModelScope.launch {
+            if (robotState != "beacon") { addLog("Select BLE mode first"); return@launch }
+            val reply = client.send(ip, portNum, "beacons", 1000)
+            beaconReadings = reply ?: "No reply"
         }
     }
 
@@ -145,6 +203,7 @@ class RobotViewModel(app: Application) : AndroidViewModel(app) {
         if (!text.startsWith("state=")) return
         val m = RobotClient.parseStatus(text)
         status = m
+        m["beacons"]?.let { beaconReadings = if (it.isBlank()) "No fresh beacons" else it }
         if (SystemClock.elapsedRealtime() > holdSyncUntil) {
             m["strength"]?.toFloatOrNull()?.let { strength = it }
             m["freq"]?.toFloatOrNull()?.let { frequency = it }
@@ -190,7 +249,11 @@ class RobotViewModel(app: Application) : AndroidViewModel(app) {
     /** Called from the activity's start/stop: poll the robot only while the app is visible. */
     fun onForeground(fg: Boolean) {
         pollJob?.cancel()
-        if (!fg) return
+        if (!fg) {
+            stateJob?.cancel(); busy = false
+            if (driving) { cancelDrive(); sendQuick("standby") }
+            return
+        }
         pollJob = viewModelScope.launch {
             while (isActive) {
                 if (autoRefresh && ip.isNotBlank() && !busy && robotState != "sleep") refresh(silent = true)

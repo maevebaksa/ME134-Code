@@ -1,0 +1,148 @@
+# Steam Deck, BLE beacons and pool setup
+
+The fish firmware, Steam Deck controller and Android app expose four control modes:
+
+| Mode | Command | Behavior |
+|---|---|---|
+| Manual | `manual` (legacy `udp` works) | Camera and BLE off; manual tail control |
+| AprilTag | `tag` | Camera reads tag36h11 IDs and executes the mapped action |
+| Yellow square | `yellow` | Camera slows/stops the tail according to square area |
+| BLE | `ble` | Camera off, scans beacons; motors stay stopped until a destination is selected |
+
+`standby` / `stop` always cancels autonomous control and stops the tail. `beacon N`
+selects beacon 1–16 and starts experimental RSSI homing. `ble` cancels homing while
+keeping the scanner active. BLE selection and arrival threshold are not saved to
+the fish's flash and do not automatically resume after reset.
+
+## Build and flash
+
+From the repository root:
+
+```sh
+pio run -e xiao_esp32s3 -t upload
+# Your Seeed XIAO ESP32-C6 beacons:
+pio run -e xiao_esp32c6_beacon -t upload
+```
+
+Specify `--upload-port` if more than one board is plugged in. The S3 build retains
+the existing D0/D1/D9 motor wiring. The C6 builds do not compile motor or camera code.
+Choose the build matching your actual C6 board; no hardware has been flashed by this change.
+The XIAO-C6 target uses the 4 MB `min_spiffs` partition layout: two 1.875 MB app
+slots, so the combined Wi-Fi/BLE firmware fits. Flash through PlatformIO over USB
+to install the matching partition table as well as the application.
+
+## Shared Wi-Fi information
+
+Both targets read `src/secrets.h` when present, using the existing `KNOWN_NETWORKS`
+format in `src/secrets.example.h`. The file stays git-ignored. `DEFAULT_WIFI_SSID`
+and `DEFAULT_WIFI_PASS` are also supported. They then try the saved setup network
+if its SSID is not already in the shared list. With no saved SSID, they use the
+existing network defaults from `src/settings.h`.
+
+No ignored `secrets.h` was included in the GitHub checkout. Network credentials
+stored only in an already-flashed fish's NVS cannot be recovered from GitHub.
+Put any additional networks in the shared secrets file before building both targets.
+The C6 always uses DHCP, even if the shared list gives the fish a static IP; multiple
+boards must not claim the same address.
+
+Each beacon broadcasts BLE even while Wi-Fi is unavailable. After unsuccessful
+connection attempts it opens `FishBeacon-<id>-<chip suffix>`, password `flapper1234`,
+with setup at `http://192.168.4.1`. Its normal Wi-Fi IP also serves the setup page.
+The page configures and saves ID, transmit power, and an additional Wi-Fi network.
+The scan endpoint shows nearby SSIDs and Wi-Fi signal strength, never passwords.
+If you use only a shared network, discovery on the Deck finds the page without
+joining the setup AP. All beacons start as ID 1: assign unique IDs before navigation.
+
+## Run on Steam Deck
+
+In Desktop Mode, copy/clone the repository and run:
+
+```sh
+cd ME134-Code
+python3 tools/deck_server.py
+```
+
+Open `http://127.0.0.1:8080` in a browser on that Deck. No Python packages, root access,
+or SteamOS changes are required. Keep the server terminal running. The bridge binds
+only to loopback, and sends commands to the explicitly selected fish over UDP.
+Allow UDP 4210 and 4211 on your local network if a firewall blocks discovery.
+
+For gamepad input, add the browser as a non-Steam game, open the local controller
+page in it, and choose Steam Input's **Gamepad** template. Keep the bridge running
+on the same Deck. Browser/gamepad support still needs verification on the physical
+Deck; the page shows “Gamepad ready” when a standard-mapped gamepad is detected.
+Touch/mouse controls work without a gamepad. Steam+X opens the Deck's keyboard.
+
+1. Enter the fish IP or **Find robots**, choose a result, then **Connect**.
+2. Select one of the four modes. BLE mode initially listens without swimming.
+3. For manual swimming, hold **A** (left stick steers) or **Hold to swim**.
+   **B**, **Space**, or **STOP** stops the tail. Losing focus, releasing the control,
+   or losing the controller stops manual motion; firmware expires missing `drive`
+   updates after 750 ms. These safeguards apply to the new `drive` command, not
+   the legacy latched `flap` command available in the advanced console.
+4. Set strength, frequency, steering, and bias type. The advanced console exposes
+   every existing firmware command, including calibration, boot mode, and power settings.
+5. Select a camera mode before opening video. Manual/BLE modes turn the camera off.
+
+The Android app has the same four modes, BLE selection/arrival threshold/telemetry,
+and continuously refreshed manual drive with the same firmware timeout. Manual
+drive stops when the app goes into the background. Pool editing is on the Deck.
+
+## Pool and beacon coordinates
+
+Enter width and height in metres. Coordinates start at the pool's top-left: +X right,
++Y down. Enter each board's unique ID and its measured X/Y position, then choose
+**Save pool & positions**. The default three-beacon layout is an example; replace it
+with your actual pool dimensions and installation. Save location:
+`~/.config/flapper/pool.json` (override with `--config`).
+
+Choose a destination and **Swim toward beacon**. The fish uses that beacon's
+filtered BLE signal strength to probe forward and turn if the signal worsens.
+It stops when the signal is lost for 3 seconds or the configured arrival threshold
+is exceeded continuously for 2 seconds. Arrival latches until a new destination
+command. Wi-Fi loss stops homing. Loss of the Deck alone does not cancel onboard
+autonomous modes; use STOP before leaving an autonomous run unattended.
+
+The map marks the configured beacon locations. With at least three fresh,
+non-collinear beacons it can also display a **rough RSSI-derived** fish position.
+Calibrate each anchor's `RSSI at 1 m` and path exponent for your setup. The fit
+residual is displayed; it is not a bound on position error. Missing/collinear data
+and estimates outside the pool are rejected rather than clamped into a plausible position.
+
+BLE RSSI does not measure heading. At bathtub scale, reflections and water can
+overwhelm the useful signal differences. This is experimental homing, not reliable
+waypoint navigation, collision avoidance, FTM ranging, or a software pool fence.
+Configured coordinates support the map/range estimate; they do not supply the
+missing heading. External visual tracking would be needed for reliable XY path control.
+
+## Added protocol
+
+| Command | Result |
+|---|---|
+| `drive <strength> <Hz> <bias>` | Atomic manual update; expires in 750 ms |
+| `ble` | Enter BLE mode without swimming |
+| `beacons` | Fresh `ID:RSSI:age_ms` samples in BLE mode |
+| `beacon <1..16>` | Start homing toward an anchor |
+| `arrival <-100..-20>` | Set arrival threshold in dBm for this session |
+
+Fish UDP port is unchanged (default 4210). C6 discovery is `status` / `discover`
+on UDP 4211. The BLE packet has a versioned seven-byte experimental manufacturer
+payload, IDs 1–16, and carries no Wi-Fi credentials.
+
+## Verification
+
+```sh
+python -m unittest discover -s tests -v
+node tests/test_deck_controls.cjs
+g++ -std=c++17 -O2 tests/test_square.cpp -o tests/test_square
+./tests/test_square
+pio run -e xiao_esp32s3 -e xiao_esp32c6_beacon
+cd android
+./gradlew assembleDebug
+```
+
+After flashing, verify manual timeout by stopping the Deck bridge while swimming;
+test mode switching repeatedly with video open; show yellow squares at multiple
+rotations; test tag IDs 1–4 including the stop tag; unplug a selected beacon and
+confirm the tail stops. Radio homing and camera detection still require these
+physical-hardware checks under the actual pool lighting and network conditions.

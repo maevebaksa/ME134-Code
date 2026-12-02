@@ -5,6 +5,7 @@
 #include <esp_heap_caps.h>
 #include <img_converters.h>
 #include <math.h>
+#include <atomic>
 
 extern "C" {
 #include "apriltag.h"
@@ -29,14 +30,15 @@ const uint32_t DETECT_STACK = 36 * 1024;    // AprilTag needs a big stack
 
 TagCfg C;
 Tags::ActionCb actionCb = nullptr;
-volatile bool running = false;
-volatile bool capDone = true, detDone = true;
+std::atomic<bool> running{false}, capDone{true}, detDone{true};
+portMUX_TYPE cfgMux = portMUX_INITIALIZER_UNLOCKED;
 TaskHandle_t detTask = nullptr;
 
 uint8_t *small = nullptr;                   // half-resolution copy that is JPEG-encoded for the stream
 uint8_t *rgb = nullptr;                     // the same as grey RGB888 (the encoder's grayscale mode turns out green)
 uint8_t *work = nullptr;                    // copy of the newest frame handed to the detector
-volatile bool workBusy = false;
+std::atomic<bool> workBusy{false};
+uint32_t workAt = 0; // published with workBusy's release/acquire synchronization
 
 SemaphoreHandle_t resMtx = nullptr;
 Tags::Info res;
@@ -54,6 +56,14 @@ float polyArea(const float p[4][2]) {
 void detectorTask(void *) {
   apriltag_family_t *tf = tag36h11_create();
   apriltag_detector_t *td = apriltag_detector_create();
+  if (!tf || !td) {
+    if (td) apriltag_detector_destroy(td);
+    if (tf) tag36h11_destroy(tf);
+    if (actionCb) actionCb(Tags::ACT_STOP);
+    // Keep this notification target alive until capture stops during mode teardown.
+    while (running || !capDone) vTaskDelay(pdMS_TO_TICKS(20));
+    detDone = true; vTaskDelete(nullptr); return;
+  }
   apriltag_detector_add_family_bits(td, tf, 2);        // allow up to 2 bit errors
   td->quad_sigma = 0.8f;
   td->refine_edges = 1;
@@ -69,7 +79,9 @@ void detectorTask(void *) {
   while (running) {
     if (!ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(200)) || !workBusy) continue;
 
+    portENTER_CRITICAL(&cfgMux);
     TagCfg c = C;
+    portEXIT_CRITICAL(&cfgMux);
     td->quad_decimate = c.decimate;
 
     image_u8_t im = {
@@ -116,8 +128,13 @@ void detectorTask(void *) {
       info.det = det;
       info.tagsize = c.size;
       info.fx = c.fx; info.fy = c.fy; info.cx = c.cx; info.cy = c.cy;
-      apriltag_pose_t pose;
-      estimate_tag_pose(&info, &pose);
+      apriltag_pose_t pose = {};
+      double error = estimate_tag_pose(&info, &pose);
+      if (!pose.R || !pose.t || !isfinite(error)) {
+        if (pose.R) matd_destroy(pose.R);
+        if (pose.t) matd_destroy(pose.t);
+        continue;
+      }
       t.yaw = atan2(MATD_EL(pose.R, 1, 0), MATD_EL(pose.R, 0, 0)) * RAD_TO_DEG;
       t.pitch = atan2(-MATD_EL(pose.R, 2, 0), sqrt(pow(MATD_EL(pose.R, 2, 1), 2) + pow(MATD_EL(pose.R, 2, 2), 2))) * RAD_TO_DEG;
       t.roll = atan2(MATD_EL(pose.R, 2, 1), MATD_EL(pose.R, 2, 2)) * RAD_TO_DEG;
@@ -138,13 +155,12 @@ void detectorTask(void *) {
     // relevant is seen the last action is held for holdMs and then the tail stops.
     uint32_t now = millis();
     int next = action;
-    if (stopSeen)           { next = Tags::ACT_STOP; lastActionTag = now; }
-    else if (bestAct >= 0)  { next = bestAct;        lastActionTag = now; }
+    if (now - workAt > c.holdMs) next = Tags::ACT_STOP; // don't act on a stale image after a slow detection
+    else if (stopSeen)      { next = Tags::ACT_STOP; lastActionTag = workAt; }
+    else if (bestAct >= 0)  { next = bestAct;        lastActionTag = workAt; }
     else if (now - lastActionTag > c.holdMs) next = Tags::ACT_STOP;
-    if (next != action) {
-      action = next;
-      if (actionCb) actionCb(action);
-    }
+    action = next;
+    if (actionCb) actionCb(action); // refresh even if unchanged; queue loss must not latch motion
 
     out.action = action;
     out.detectMs = dt;
@@ -169,12 +185,14 @@ void captureTask(void *) {
     camera_fb_t *fb = esp_camera_fb_get();
     if (!fb) { vTaskDelay(pdMS_TO_TICKS(20)); continue; }
 
-    if (running && !workBusy && fb->len == (size_t)W * H) {   // hand the detector a copy when it is free
+    bool valid = fb->format == PIXFORMAT_GRAYSCALE && fb->width == W && fb->height == H && fb->len == (size_t)W * H;
+    if (running && !workBusy && valid) {   // hand the detector a copy when it is free
       memcpy(work, fb->buf, fb->len);
+      workAt = millis();
       workBusy = true;
       xTaskNotifyGive(detTask);                                // detTask stays valid until end() has seen us exit
     }
-    if (CamServer::viewers() > 0 && small && fb->width == W) {   // only encode video if someone is watching
+    if (CamServer::viewers() > 0 && small && valid) {   // only encode video if someone is watching
       // The software JPEG encoder is slow, so stream a 2x2-averaged half-resolution (320x240) copy, about 4x faster.
       // (Detection still uses the full 640x480; the page draws tag outlines from the full-size coordinates.)
       uint32_t hist[256] = {0};
@@ -216,7 +234,7 @@ const char PAGE[] PROGMEM = R"HTML(<!doctype html><html><head><meta charset=utf-
 <meta name=viewport content="width=device-width,initial-scale=1"><title>Flapper AprilTag</title>
 <style>body{margin:0;background:#0f1418;color:#e6edf3;font:16px system-ui;text-align:center}
 .vid{position:relative;max-width:640px;margin:12px auto 0}.vid img,.vid canvas{width:100%;display:block;border-radius:12px;background:#000}
-.vid canvas{position:absolute;left:0;top:0}
+.vid canvas{position:absolute;left:0;top:0;background:transparent;pointer-events:none}
 .card{max-width:640px;margin:12px auto;padding:14px;background:#1a222a;border-radius:16px;text-align:left}
 .big{font-size:28px;font-weight:700}small{color:#9aa7b3}table{width:100%;border-collapse:collapse;font-size:14px}
 td,th{padding:4px 6px;text-align:right}th:first-child,td:first-child{text-align:left}
@@ -262,7 +280,9 @@ async function tick(){try{const s=await (await fetch('/status')).json();
 
 size_t statusJson(char *b, size_t n) {
   Tags::Info i = Tags::info();
+  portENTER_CRITICAL(&cfgMux);
   TagCfg c = C;
+  portEXIT_CRITICAL(&cfgMux);
   int len = snprintf(b, n, "{\"action\":%d,\"ms\":%u,\"fps\":%.1f,\"size\":%.4f,\"fx\":%.1f,\"cam\":\"auto exposure\",\"tags\":[",
                      i.action, (unsigned)i.detectMs, i.fps, c.size, c.fx);
   for (int k = 0; k < i.n && len < (int)n - 330; k++) {
@@ -278,7 +298,7 @@ size_t statusJson(char *b, size_t n) {
 }
 
 void applySensor(sensor_t *s, const TagCfg &c) {
-  s->set_hmirror(s, 0);                       // mirrored images can NOT be detected
+  s->set_hmirror(s, c.vflip ? 1 : 0);        // flip BOTH axes for a 180-degree rotation, never reflect tag codes
   s->set_vflip(s, c.vflip ? 1 : 0);
   s->set_brightness(s, 0);
   s->set_contrast(s, 1);                      // slightly more contrast helps
@@ -296,7 +316,9 @@ void applySensor(sensor_t *s, const TagCfg &c) {
 
 bool Tags::begin(const TagCfg &cfg, ActionCb cb, CamServer::CmdFn cmd) {
   if (running) return true;
+  portENTER_CRITICAL(&cfgMux);
   C = cfg;
+  portEXIT_CRITICAL(&cfgMux);
   actionCb = cb;
   res = Info();
 
@@ -340,9 +362,14 @@ bool Tags::begin(const TagCfg &cfg, ActionCb cb, CamServer::CmdFn cmd) {
 
   running = true;
   workBusy = false;
-  capDone = detDone = false;
-  xTaskCreatePinnedToCore(detectorTask, "apriltag", DETECT_STACK, nullptr, 1, &detTask, 1);
-  xTaskCreatePinnedToCore(captureTask, "tagcam", 6144, nullptr, 2, nullptr, 1);
+  capDone = true; detDone = false;
+  if (xTaskCreatePinnedToCore(detectorTask, "apriltag", DETECT_STACK, nullptr, 1, &detTask, 1) != pdPASS) {
+    detDone = true; Tags::end(); return false;
+  }
+  capDone = false;
+  if (xTaskCreatePinnedToCore(captureTask, "tagcam", 8192, nullptr, 1, nullptr, 0) != pdPASS) {
+    capDone = true; Tags::end(); return false;
+  }
   LOG("tags: running (free heap %u, psram %u), video at http://<ip>/\n", ESP.getFreeHeap(), ESP.getFreePsram());
   return true;
 }
@@ -352,7 +379,7 @@ void Tags::end() {
   running = false;
   // The capture task notifies the detector task, so wait for the capture task to be gone first; the detector
   // notices `running == false` on its own within 200 ms.
-  for (int i = 0; i < 150 && !(capDone && detDone); i++) vTaskDelay(pdMS_TO_TICKS(20));
+  while (!(capDone && detDone)) vTaskDelay(pdMS_TO_TICKS(20)); // workers must finish before buffers are freed
   detTask = nullptr;
   CamServer::stop();
   esp_camera_deinit();
@@ -366,7 +393,9 @@ void Tags::end() {
 bool Tags::active() { return running; }
 
 void Tags::setParams(const TagCfg &cfg) {
+  portENTER_CRITICAL(&cfgMux);
   C = cfg;
+  portEXIT_CRITICAL(&cfgMux);
   if (running) { sensor_t *s = esp_camera_sensor_get(); if (s) applySensor(s, C); }
 }
 
@@ -384,7 +413,7 @@ Tags::Info Tags::info() {
 // Put the tag straight on at a known distance: focal length in pixels = apparent side (px) * distance / real side.
 bool Tags::calibrateFocal(TagCfg &cfg, float distM, char *msg, size_t n) {
   Info i = info();
-  if (!running || i.n == 0) { snprintf(msg, n, "no tag in view"); return false; }
+  if (!running || i.n == 0 || i.ageMs > 1000) { snprintf(msg, n, "no fresh tag in view"); return false; }
   const Tag *best = &i.tag[0];
   for (int k = 1; k < i.n; k++) if (i.tag[k].sidePx > best->sidePx) best = &i.tag[k];
   // Mean edge length is a better "side" than sqrt(area) when the tag is slightly tilted.
@@ -396,7 +425,9 @@ bool Tags::calibrateFocal(TagCfg &cfg, float distM, char *msg, size_t n) {
   e /= 4;
   cfg.fx = cfg.fy = e * distM / cfg.size;
   tagSanitize(cfg);
+  portENTER_CRITICAL(&cfgMux);
   C = cfg;
+  portEXIT_CRITICAL(&cfgMux);
   snprintf(msg, n, "ok focal length fx=fy=%.1f px (tag ID %d is %.0f px wide at %.2f m). Face the tag straight on for best results",
            cfg.fx, best->id, e, distM);
   return true;

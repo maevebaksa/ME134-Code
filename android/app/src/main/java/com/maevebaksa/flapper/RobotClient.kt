@@ -20,9 +20,10 @@ class RobotClient {
         withContext(Dispatchers.IO) {
             val addr = try { InetAddress.getByName(ip.trim()) } catch (e: Exception) { return@withContext null }
             DatagramSocket().use { s ->
+                s.connect(addr, port) // reject replies from other devices
                 s.soTimeout = 150
                 val data = cmd.toByteArray()
-                val buf = ByteArray(512)
+                val buf = ByteArray(4096)
                 val deadline = SystemClock.elapsedRealtime() + timeoutMs
                 while (SystemClock.elapsedRealtime() < deadline) {
                     currentCoroutineContext().ensureActive()
@@ -56,7 +57,7 @@ class RobotClient {
                 s.broadcast = true
                 s.soTimeout = 150
                 val data = "status".toByteArray()
-                val buf = ByteArray(512)
+                val buf = ByteArray(4096)
                 val deadline = SystemClock.elapsedRealtime() + listenMs
                 var lastSend = 0L
                 while (SystemClock.elapsedRealtime() < deadline) {

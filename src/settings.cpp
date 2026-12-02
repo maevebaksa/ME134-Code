@@ -30,8 +30,8 @@ void tagSanitize(TagCfg &t) {
 void settingsLoad(Config &c) {
   Preferences p;
   p.begin("flapper", false);
-  strlcpy(c.ssid, p.getString("ssid", "").c_str(), sizeof c.ssid);
-  strlcpy(c.pass, p.getString("pass", "").c_str(), sizeof c.pass);
+  strlcpy(c.ssid, p.getString("ssid", c.ssid).c_str(), sizeof c.ssid);
+  strlcpy(c.pass, p.getString("pass", c.pass).c_str(), sizeof c.pass);
   c.useStatic = p.getBool("static", false);
   strlcpy(c.ip,   p.getString("ip", "").c_str(), sizeof c.ip);
   strlcpy(c.gw,   p.getString("gw", "").c_str(), sizeof c.gw);
@@ -55,10 +55,14 @@ void settingsLoad(Config &c) {
   c.tag.fy       = p.getFloat("tfy", c.tag.fy);
   c.tag.cx       = p.getFloat("tcx", c.tag.cx);
   c.tag.cy       = p.getFloat("tcy", c.tag.cy);
-  c.tag.idFlap   = p.getChar("tif", c.tag.idFlap);
-  c.tag.idRight  = p.getChar("tir", c.tag.idRight);
-  c.tag.idLeft   = p.getChar("til", c.tag.idLeft);
-  c.tag.idStop   = p.getChar("tis", c.tag.idStop);
+  // Read legacy signed-byte mappings once; new mappings support the full family.
+  auto tagId = [&](const char *key, int16_t fallback) {
+    return p.getType(key) == PT_I8 ? (int16_t)p.getChar(key, fallback) : p.getShort(key, fallback);
+  };
+  c.tag.idFlap   = tagId("tif", c.tag.idFlap);
+  c.tag.idRight  = tagId("tir", c.tag.idRight);
+  c.tag.idLeft   = tagId("til", c.tag.idLeft);
+  c.tag.idStop   = tagId("tis", c.tag.idStop);
   c.tag.turnBias = p.getChar("tturn", c.tag.turnBias);
   c.tag.holdMs   = p.getUShort("thold", c.tag.holdMs);
   c.tag.decimate = p.getFloat("tdec", c.tag.decimate);
@@ -100,10 +104,10 @@ void settingsSave(const Config &c) {
   p.putFloat("tfy", c.tag.fy);
   p.putFloat("tcx", c.tag.cx);
   p.putFloat("tcy", c.tag.cy);
-  p.putChar("tif", c.tag.idFlap);
-  p.putChar("tir", c.tag.idRight);
-  p.putChar("til", c.tag.idLeft);
-  p.putChar("tis", c.tag.idStop);
+  p.putShort("tif", c.tag.idFlap);
+  p.putShort("tir", c.tag.idRight);
+  p.putShort("til", c.tag.idLeft);
+  p.putShort("tis", c.tag.idStop);
   p.putChar("tturn", c.tag.turnBias);
   p.putUShort("thold", c.tag.holdMs);
   p.putFloat("tdec", c.tag.decimate);

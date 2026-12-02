@@ -78,6 +78,7 @@ fun FlapperScreen(vm: RobotViewModel) {
             Header(vm)
             ConnectionCard(vm)
             ModeCard(vm)
+            if (vm.robotState == "beacon") BeaconCard(vm)
             StateCard(vm)
             SteeringCard(vm)
             TuningCard(vm)
@@ -165,14 +166,16 @@ private fun ModeCard(vm: RobotViewModel) {
     val ctx = LocalContext.current
     SectionCard("Control mode") {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-            FilterChip(selected = !camera, onClick = { vm.sendState("udp") }, label = { Text("UDP") }, modifier = Modifier.weight(1f))
+            FilterChip(selected = !camera && st != "beacon", onClick = { vm.sendState("manual") }, label = { Text("Manual") }, modifier = Modifier.weight(1f))
             FilterChip(selected = st == "track", onClick = { vm.sendState("yellow") }, label = { Text("Yellow") }, modifier = Modifier.weight(1f))
             FilterChip(selected = st == "tag", onClick = { vm.sendState("tag") }, label = { Text("AprilTag") }, modifier = Modifier.weight(1f))
         }
+        FilterChip(selected = st == "beacon", onClick = { vm.sendState("ble") }, label = { Text("BLE beacons") }, modifier = Modifier.fillMaxWidth())
         Text(
             when (st) {
                 "track" -> "Following the yellow square: the bigger it gets, the slower the tail; it stops when the square fills the view."
                 "tag" -> "Reading AprilTags: ID 1 flap, 2 right, 3 left, 4 stop."
+                "beacon" -> "BLE mode: select a destination to start experimental RSSI homing. Camera is off."
                 else -> "Manual control from this app. Camera is off for lowest power."
             },
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -186,16 +189,33 @@ private fun ModeCard(vm: RobotViewModel) {
     }
 }
 
+@Composable
+private fun BeaconCard(vm: RobotViewModel) {
+    SectionCard("BLE destination") {
+        OutlinedTextField(value = vm.beaconId, onValueChange = { vm.beaconId = it }, label = { Text("Beacon ID (1–16)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+        OutlinedTextField(value = vm.arrivalInput, onValueChange = { vm.arrivalInput = it }, label = { Text("Arrival RSSI (-100 to -20 dBm)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = vm::followBeacon) { Text("Swim to beacon") }
+            OutlinedButton(onClick = { vm.sendState("ble") }) { Text("Stop swimming") }
+        }
+        OutlinedButton(onClick = vm::scanBeacons) { Text("Refresh beacons") }
+        Text("${vm.status["homing"] ?: "idle"} · target ${vm.status["target"] ?: "-"}")
+        Text(vm.beaconReadings, fontFamily = FontFamily.Monospace)
+        Text("Readings: ID:RSSI:age(ms). Signal strength is not an accurate distance or heading. Calibrate the stopping threshold in your pool.", style = MaterialTheme.typography.bodySmall)
+    }
+}
+
 // ------------------------------------------------------------------ states
 
 @Composable
 private fun StateCard(vm: RobotViewModel) {
     val st = vm.robotState
-    SectionCard("Mode") {
+    SectionCard("Motion & power") {
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             StateTile("Flap", Icons.Filled.PlayArrow, st == "flap", Modifier.weight(1f)) { vm.sendState("flap") }
             StateTile("Standby", Icons.Filled.Pause, st == "standby", Modifier.weight(1f)) { vm.sendState("standby") }
         }
+        Text("Manual Flap stops if this app disconnects or goes into the background.", style = MaterialTheme.typography.bodySmall)
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             StateTile("Sleep", Icons.Filled.Bedtime, st == "sleep", Modifier.weight(1f)) { vm.sendState("sleep") }
             StateTile("Wake", Icons.Filled.WbSunny, false, Modifier.weight(1f)) { vm.sendState("wake") }

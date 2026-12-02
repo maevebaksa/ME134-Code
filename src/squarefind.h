@@ -8,7 +8,7 @@
 //  1. Gray-world white balance, estimated from the scene's own neutral (low saturation) pixels, so a blue or
 //     warm tint from the lens / acrylic / lighting does not move yellow out of the detection window.
 //  2. Yellow pixels (hue 28..78 degrees, enough saturation and brightness) -> 3x3 majority filter against speckle.
-//  3. Connected blobs. For each blob big enough, the smallest enclosing rectangle over 6 orientations gives
+//  3. Connected blobs. For each blob big enough, the smallest enclosing rectangle over 18 orientations gives
 //        fill   = blob area / rectangle area     (square ~1.0, circle 0.78, triangle 0.5)
 //        aspect = short side / long side         (square 1.0)
 //     A blob is a square if fill >= 0.82 and aspect >= 0.55. A blob covering >= 20 % of the view may be a square
@@ -107,9 +107,9 @@ inline Result find(const uint8_t *rgb565, const Buffers &B, float minPct) {
   // 3. blobs
   int minPx = (int)(minPct * N / 100.0f);
   if (minPx < 12) minPx = 12;
-  static const float ang[6] = {0, 15, 30, 45, 60, 75};
-  float cs[6], sn[6];
-  for (int k = 0; k < 6; k++) { cs[k] = cosf(ang[k] * 3.14159265f / 180.0f); sn[k] = sinf(ang[k] * 3.14159265f / 180.0f); }
+  constexpr int ANGLES = 18;  // 5-degree steps: squares between the old 15-degree bins were rejected
+  float cs[ANGLES], sn[ANGLES];
+  for (int k = 0; k < ANGLES; k++) { cs[k] = cosf(k * 5 * 3.14159265f / 180.0f); sn[k] = sinf(k * 5 * 3.14159265f / 180.0f); }
 
   int bestN = 0;
   for (int seed = 0; seed < N; seed++) {
@@ -131,7 +131,7 @@ inline Result find(const uint8_t *rgb565, const Buffers &B, float minPct) {
     // smallest enclosing rectangle over a few orientations
     float bestRect = 1e9f, bw = 1, bh = 1;
     int x0 = W, y0 = H, x1 = 0, y1 = 0;
-    for (int k = 0; k < 6; k++) {
+    for (int k = 0; k < ANGLES; k++) {
       float umin = 1e9f, umax = -1e9f, vmin = 1e9f, vmax = -1e9f;
       for (int i = 0; i < n; i++) {
         int p = B.queue[i];

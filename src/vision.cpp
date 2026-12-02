@@ -4,6 +4,8 @@
 #include <Arduino.h>
 #include <esp_camera.h>
 #include <img_converters.h>
+#include <jpeg_decoder.h>
+#include <atomic>
 #include <math.h>
 
 #if FLAPPER_LOG
@@ -23,12 +25,16 @@ const float STOP_HYST_PCT = 3.0f;           // resume flapping this far below th
 
 VisionCfg P;
 Vision::TargetCb targetCb = nullptr;
-volatile bool running = false;
-TaskHandle_t task = nullptr;
+std::atomic<bool> running{false}, taskDone{true};
+portMUX_TYPE infoMux = portMUX_INITIALIZER_UNLOCKED;
 Vision::Info inf;
 
 uint8_t *rgb565 = nullptr;                  // 160 x 120 analysis image (decoded straight from the camera JPEG)
 SquareFind::Buffers B = {nullptr, nullptr, nullptr};
+void freeBuffers() {
+  free(rgb565); free(B.mask); free(B.tmp); free(B.queue);
+  rgb565 = nullptr; B.mask = B.tmp = nullptr; B.queue = nullptr;
+}
 
 // ---------------------------------------------------------------- capture + control task
 
@@ -36,7 +42,6 @@ void captureTask(void *) {
   float ema = 0;                            // smoothed square size, % of the view
   uint32_t lastSeen = 0;
   bool tooClose = false;
-  float lastHz = -1;
   uint32_t fpsT = millis();
   int frames = 0;
 
@@ -45,11 +50,21 @@ void captureTask(void *) {
     if (!fb) { vTaskDelay(pdMS_TO_TICKS(20)); continue; }
 
     CamServer::publish(fb->buf, fb->len);
-    bool ok = jpg2rgb565(fb->buf, fb->len, rgb565, JPG_SCALE_4X);       // 640x480 -> 160x120
+    // jpg2rgb565 uses native little-endian words; SquareFind consumes high byte first.
+    // Explicit decoding also bounds writes if a malformed JPEG reports a larger image.
+    esp_jpeg_image_cfg_t decode = {};
+    decode.indata = fb->buf; decode.indata_size = fb->len;
+    decode.outbuf = rgb565; decode.outbuf_size = N * 2;
+    decode.out_format = JPEG_IMAGE_FORMAT_RGB565; decode.out_scale = JPEG_IMAGE_SCALE_1_4;
+    decode.flags.swap_color_bytes = 1;
+    esp_jpeg_image_output_t output = {};
+    bool ok = esp_jpeg_decode(&decode, &output) == ESP_OK && output.width == W && output.height == H;
     esp_camera_fb_return(fb);
     if (!ok) continue;
 
+    portENTER_CRITICAL(&infoMux);
     VisionCfg p = P;
+    portEXIT_CRITICAL(&infoMux);
     SquareFind::Result r = SquareFind::find(rgb565, B, p.minPct);
     uint32_t now = millis();
 
@@ -76,6 +91,7 @@ void captureTask(void *) {
       hz = p.fmax + (p.fmin - p.fmax) * t;
     }
 
+    portENTER_CRITICAL(&infoMux);
     inf.status = status;
     inf.areaPct = r.found ? r.areaPct : 0;
     inf.yellowPct = r.yellowPct;
@@ -84,13 +100,13 @@ void captureTask(void *) {
     else { inf.box[0] = inf.box[1] = inf.box[2] = inf.box[3] = 0; }
     frames++;
     if (now - fpsT >= 2000) { inf.fps = frames * 1000.0f / (now - fpsT); frames = 0; fpsT = now; }
+    portEXIT_CRITICAL(&infoMux);
 
-    if (((hz > 0) != (lastHz > 0) || fabsf(hz - lastHz) >= 0.15f) && targetCb) {
-      lastHz = hz;
+    if (targetCb) {  // periodic refresh recovers from a full command queue and feeds the watchdog
       targetCb(hz);
     }
   }
-  task = nullptr;
+  taskDone = true;
   vTaskDelete(nullptr);
 }
 
@@ -100,7 +116,7 @@ const char PAGE[] PROGMEM = R"HTML(<!doctype html><html><head><meta charset=utf-
 <meta name=viewport content="width=device-width,initial-scale=1"><title>Flapper yellow square</title>
 <style>body{margin:0;background:#0f1418;color:#e6edf3;font:16px system-ui;text-align:center}
 .vid{position:relative;max-width:640px;margin:12px auto 0}.vid img,.vid canvas{width:100%;display:block;border-radius:12px;background:#000;min-height:120px}
-.vid canvas{position:absolute;left:0;top:0}
+.vid canvas{position:absolute;left:0;top:0;background:transparent;pointer-events:none}
 .card{max-width:640px;margin:12px auto;padding:14px;background:#1a222a;border-radius:16px;text-align:left}
 .big{font-size:26px;font-weight:700}.bar{height:14px;background:#2b3641;border-radius:8px;position:relative;overflow:hidden;margin-top:8px}
 .fill{height:100%;background:#ffd400;width:0}.mark{position:absolute;top:0;bottom:0;width:2px;background:#ff5252}
@@ -135,12 +151,15 @@ async function tick(){try{const s=await (await fetch('/status',{cache:'no-store'
 </script></body></html>)HTML";
 
 size_t statusJson(char *b, size_t n) {
+  portENTER_CRITICAL(&infoMux);
   VisionCfg p = P;
+  auto snapshot = inf;
+  portEXIT_CRITICAL(&infoMux);
   return snprintf(b, n,
            "{\"status\":%u,\"area\":%.1f,\"yellow\":%.1f,\"hz\":%.2f,\"fps\":%.1f,\"stop\":%.1f,\"min\":%.1f,\"slow\":%.1f,"
            "\"fmax\":%.1f,\"fmin\":%.1f,\"box\":[%d,%d,%d,%d]}",
-           inf.status, inf.areaPct, inf.yellowPct, inf.hz, inf.fps, p.stopPct, p.minPct, p.slowPct, p.fmax, p.fmin,
-           inf.box[0], inf.box[1], inf.box[2], inf.box[3]);
+           snapshot.status, snapshot.areaPct, snapshot.yellowPct, snapshot.hz, snapshot.fps, p.stopPct, p.minPct, p.slowPct, p.fmax, p.fmin,
+           snapshot.box[0], snapshot.box[1], snapshot.box[2], snapshot.box[3]);
 }
 
 }  // namespace
@@ -182,7 +201,7 @@ bool Vision::begin(const VisionCfg &cfg, TargetCb cb, CamServer::CmdFn cmd) {
   c.grab_mode = CAMERA_GRAB_LATEST;
 
   esp_err_t e = esp_camera_init(&c);
-  if (e != ESP_OK) { LOG("vision: camera init failed 0x%x\n", e); return false; }
+  if (e != ESP_OK) { LOG("vision: camera init failed 0x%x\n", e); freeBuffers(); return false; }
 
   // Stock automatic settings (auto exposure, gain and white balance) give the normal, clean picture.
   // Detection handles tint and brightness itself; nothing here fights the sensor.
@@ -197,10 +216,14 @@ bool Vision::begin(const VisionCfg &cfg, TargetCb cb, CamServer::CmdFn cmd) {
   s->set_contrast(s, 0);
   s->set_saturation(s, 1);
 
-  if (!CamServer::start(PAGE, statusJson, cmd)) { esp_camera_deinit(); return false; }
+  if (!CamServer::start(PAGE, statusJson, cmd)) { esp_camera_deinit(); freeBuffers(); return false; }
 
   running = true;
-  xTaskCreatePinnedToCore(captureTask, "vision", 8192, nullptr, 1, &task, 1);
+  taskDone = false;
+  if (xTaskCreatePinnedToCore(captureTask, "vision", 8192, nullptr, 1, nullptr, 1) != pdPASS) {
+    running = false; taskDone = true;
+    CamServer::stop(); esp_camera_deinit(); freeBuffers(); return false;
+  }
   LOG("vision: running, video at http://<ip>/\n");
   return true;
 }
@@ -208,17 +231,16 @@ bool Vision::begin(const VisionCfg &cfg, TargetCb cb, CamServer::CmdFn cmd) {
 void Vision::end() {
   if (!running) return;
   running = false;
-  for (int i = 0; i < 50 && task; i++) vTaskDelay(pdMS_TO_TICKS(20));   // wait for the capture task to exit
+  while (!taskDone) vTaskDelay(pdMS_TO_TICKS(20)); // never free memory while the worker still uses it
   CamServer::stop();
   esp_camera_deinit();
-  free(rgb565); free(B.mask); free(B.tmp); free(B.queue);
-  rgb565 = nullptr; B.mask = B.tmp = nullptr; B.queue = nullptr;
+  freeBuffers();
   LOG("vision: stopped\n");
 }
 
 bool Vision::active() { return running; }
-void Vision::setParams(const VisionCfg &cfg) { P = cfg; }
-Vision::Info Vision::info() { return inf; }
+void Vision::setParams(const VisionCfg &cfg) { portENTER_CRITICAL(&infoMux); P = cfg; portEXIT_CRITICAL(&infoMux); }
+Vision::Info Vision::info() { portENTER_CRITICAL(&infoMux); auto i = inf; portEXIT_CRITICAL(&infoMux); return i; }
 
 // ---------------------------------------------------------------- self test (no camera needed)
 

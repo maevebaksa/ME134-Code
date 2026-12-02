@@ -36,7 +36,7 @@ esp_err_t statusH(httpd_req_t *req) {
   size_t n = statusFn ? statusFn(b, sizeof b) : 0;
   httpd_resp_set_type(req, "application/json");
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-  return httpd_resp_send(req, b, n);
+  return httpd_resp_send(req, b, min(n, sizeof b - 1));
 }
 
 // /cmd?c=calibrate  etc. - runs a tuning command and returns its reply as text.
@@ -186,7 +186,11 @@ bool CamServer::start(const char *page, StatusFn status, CmdFn cmd) {
   jpg = (uint8_t *)ps_malloc(JPG_MAX);
   capBuf = (uint8_t *)ps_malloc(JPG_MAX);
   mtx = xSemaphoreCreateMutex();
-  if (!jpg || !capBuf || !mtx) { free(jpg); free(capBuf); jpg = capBuf = nullptr; return false; }
+  if (!jpg || !capBuf || !mtx) {
+    free(jpg); free(capBuf); jpg = capBuf = nullptr;
+    if (mtx) { vSemaphoreDelete(mtx); mtx = nullptr; }
+    return false;
+  }
   lastCaptureMs = 0;
   jpgLen = 0;
   seq = 0;
@@ -214,13 +218,14 @@ bool CamServer::start(const char *page, StatusFn status, CmdFn cmd) {
   c.lru_purge_enable = true;                  // if sockets run out, drop the least recently used (a dead viewer)
   c.send_wait_timeout = 3;                    // a stalled viewer is cut off after 3 s instead of 5
   if (httpd_start(&strm, &c) == ESP_OK) reg(strm, "/stream", streamH);
+  if (!ctl || !strm) { CamServer::stop(); return false; }
   return true;
 }
 
 void CamServer::stop() {
   if (!up) return;
   up = false;
-  for (int i = 0; i < 50; i++) {              // wait for every stream task to finish
+  for (;;) {              // wait for every stream task to finish before freeing their shared mutex/buffers
     bool any = false;
     for (int k = 0; k < MAX_STREAMS; k++) any |= slots[k].used;
     if (!any) break;

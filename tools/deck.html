@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Flapper · Steam Deck</title><style>
+:root{color-scheme:dark;font-family:system-ui;background:#0b1724;color:#e6f2ff}body{margin:16px}h1{font-size:25px;margin:0}h2{font-size:20px}header,.row{display:flex;gap:12px;align-items:center;flex-wrap:wrap}header{justify-content:space-between;position:sticky;top:0;z-index:5;background:#0b1724;padding:10px 0}section{background:#14273a;padding:18px;border-radius:14px;margin:14px 0}.grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}.grid section{margin:0}button,input,select{font:inherit;border-radius:8px;padding:12px;border:1px solid #536e88;background:#203e57;color:inherit;box-sizing:border-box}button{cursor:pointer;min-height:48px}button:hover{background:#315b79}button:disabled{opacity:.5}input[type=number]{width:100px}input[type=range]{width:100%;padding:0;min-height:32px}label{display:block;margin:10px 0}.stop{background:#a12f40;font-weight:bold;min-width:160px}.go{background:#146b68}.hint{color:#b2c9dc;font-size:14px}#status{white-space:pre-wrap;overflow-wrap:anywhere;min-height:60px}#log{max-height:140px;overflow:auto;font:14px monospace;white-space:pre-wrap}canvas{width:100%;background:#0c1e2c;border-radius:10px;touch-action:none}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:5px}td input{max-width:90px;width:100%}a{color:#8bdafa}#connection{color:#edc875}#hold{touch-action:none;user-select:none}.wide{grid-column:1/-1}@media(max-width:800px){.grid{grid-template-columns:1fr}body{margin:10px}td input{padding:7px}}
+</style></head><body>
+<header><div><h1>Flapper control</h1><span id="connection">Not connected</span></div><button class="stop" id="stop">STOP · B / Space</button></header>
+<section><div class="row"><label>Robot IP <input id="ip" placeholder="192.168.0.110"></label><label>UDP port <input id="port" type="number" min="1024" max="65535" value="4210"></label><button id="connect">Connect</button><button id="find">Find robots</button><select id="robots" aria-label="Discovered robots"><option>Select a discovered robot</option></select></div><p class="hint">Keep this page focused. Steam Input: Gamepad layout. Hold A to swim, left stick to steer; B stops. Touch controls also work.</p></section>
+<section><h2>Control mode</h2><div class="row"><button data-cmd="manual">Manual</button><button data-cmd="tag">AprilTag</button><button data-cmd="yellow">Yellow square</button><button data-cmd="ble">BLE beacons</button></div></section><div class="grid"><section><h2>Swim</h2><label>Strength <output id="strengthValue">45</output>%<input id="strength" type="range" min="0" max="100" value="45"></label><label>Frequency <output id="freqValue">2.5</output> Hz<input id="freq" type="range" min=".2" max="20" step=".1" value="2.5"></label><label>Steering <output id="biasValue">0</output><input id="bias" type="range" min="-100" max="100" value="0"></label><div class="row"><button class="go" id="hold">Hold to swim</button><button id="center">Center</button><label><input id="flip" type="checkbox"> Reverse steering</label><select id="mode"><option value="time">Stroke time bias</option><option value="amp">Stroke strength bias</option></select></div><div class="row"><button data-cmd="wake" id="wake">Wake (retry)</button><button data-cmd="sleep">Sleep</button><button data-cmd="save">Save tuning</button></div></section>
+<section><h2>Robot telemetry</h2><div id="status">Connect to read status.</div><div class="row"><button id="video">Open camera controls / video</button><button data-cmd="portal">Wi-Fi setup</button><button data-cmd="reboot">Reboot</button></div><label>Sleep poll interval (seconds) <input id="poll" type="number" min="1" max="3600" value="10"><button id="setpoll">Apply</button></label><p class="hint">Video is available in Yellow / AprilTag modes. Entering manual or beacon mode switches the camera off.</p></section>
+<section class="wide"><h2>Pool & positioning beacons</h2><div class="row"><label>Pool width (m) <input id="width" type="number" min=".1" step=".1"></label><label>Pool height (m) <input id="height" type="number" min=".1" step=".1"></label><button id="addBeacon">Add beacon</button><button id="savePool">Save pool & positions</button><button id="scan">Scan BLE beacons</button><button id="findBeacons">Find beacon Wi-Fi pages</button></div><p class="hint">Coordinates in metres: (0,0) is the top-left; x increases right, y increases down. Set each board's ID on its Wi-Fi page. Pool settings stay on this Steam Deck.</p>
+<table><thead><tr><th>ID</th><th>X (m)</th><th>Y (m)</th><th>RSSI at 1 m</th><th>Path exponent</th><th></th></tr></thead><tbody id="anchors"></tbody></table>
+<div class="row"><label>Destination <select id="target"></select></label><label>Arrival RSSI (dBm) <input id="arrival" type="number" min="-100" max="-20" value="-45"></label><button class="go" id="home">Swim toward beacon</button><button id="cancel">Cancel homing</button></div><p class="hint">Experimental signal-strength homing; no measured heading or collision avoidance. The pool map does not enforce a physical boundary. Calibrate arrival RSSI at your desired stopping distance. At least 3 non-collinear beacons are needed for a rough XY estimate.</p><canvas id="map" width="1000" height="360"></canvas><p id="position">Fish position unknown.</p><div id="beaconLinks"></div></section>
+<section><h2>Advanced commands</h2><p class="hint">Full firmware command access, including camera calibration, tag mapping, boot mode and power settings. Send “save” to persist supported tuning.</p><form id="commandForm" class="row"><input id="command" maxlength="63" placeholder="tagmap 1 2 3 4" aria-label="Firmware command"><button>Send</button></form><details><summary>Command reference</summary><p>boot udp|yellow|tag · ps 0|1|2 · mode time|amp · fmax/fmin Hz · min/slowarea/stoparea % · tagsize cm · calibtag cm · intrinsics fx fy cx cy · tagmap flap right left stop · tagturn bias · taghold ms · tagdecimate N · tagflip 0|1 · status · selftest · save</p></details></section><section><h2>Command log</h2><div id="log"></div></section></div>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+let sleeping=false, connected=false, endpoint=null, holding=false, gameHolding=false, driveBusy=false, pollBusy=false, scanning=false;
+let layoutDirty=false, layout=null, estimate=null, lastReply=0, lastDrive=0, wasDriving=false, wakeToken=0, previousButtons=[], inhibit=false;
+let epoch=0, commandChain=Promise.resolve();
+$('ip').value=localStorage.getItem('flapper.ip')||'';
+$('port').value=localStorage.getItem('flapper.port')||4210;
+function log(text){$('log').textContent=(new Date().toLocaleTimeString()+' '+text+'\n'+$('log').textContent).slice(0,6000)}
+async function api(path,data){const r=await fetch('/api/'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});const b=await r.json();if(!r.ok)throw Error(b.error||r.statusText);return b}
+async function send(command,quiet=false){
+ if(!endpoint)throw Error('Connect to a robot first');
+ const destination={...endpoint};
+ const task=async()=>{const r=await api('command',{...destination,command});if(r.reply.startsWith('err'))throw Error(r.reply);lastReply=performance.now();if(r.reply.startsWith('ok sleep'))sleeping=true;else if(r.reply.startsWith('ok')&&/^(wake|standby|stop|manual|udp|ble|beacon|tag|yellow|flap|drive)( |$)/.test(command))sleeping=false;if(!quiet)log(command+' → '+r.reply);return r};
+ const promise=commandChain.then(task);commandChain=promise.catch(()=>{});return promise;
+}
+function safe(command){return send(command).catch(e=>{log(e.message);return null})}
+function stop(){holding=false;gameHolding=false;wasDriving=false;inhibit=true;++epoch;++wakeToken;return safe('standby')}
+$('stop').onclick=stop;$('cancel').onclick=stop;
+$('connect').onclick=async()=>{
+ if(endpoint)await stop();
+ endpoint={ip:$('ip').value.trim(),port:Number($('port').value)};connected=false;
+ const r=await safe('status');if(!r)return;
+ if(!r.reply.startsWith('state=')){log('Selected device is not a fish');endpoint=null;return}
+ connected=true;localStorage.setItem('flapper.ip',endpoint.ip);localStorage.setItem('flapper.port',endpoint.port);$('status').textContent=r.reply;log('Connected; motion requires an explicit command');
+};
+$('find').onclick=async()=>{try{const found=await api('discover',{port:Number($('port').value)});$('robots').replaceChildren(new Option('Select a robot',''));for(const r of found)$('robots').add(new Option(r.ip,r.ip));log(found.length+' robot(s) found')}catch(e){log(e.message)}};
+$('robots').onchange=()=>{$('ip').value=$('robots').value};
+for(const id of ['strength','freq','bias'])$(id).oninput=()=>{$(id+'Value').textContent=$(id).value};
+$('center').onclick=()=>{$('bias').value=0;$('biasValue').textContent=0};
+$('mode').onchange=()=>safe('mode '+$('mode').value);
+$('setpoll').onclick=()=>safe('poll '+$('poll').value);
+for(const button of document.querySelectorAll('[data-cmd]'))button.onclick=async()=>{
+ const command=button.dataset.cmd;holding=false;gameHolding=false;wasDriving=false;++epoch;++wakeToken;inhibit=true;scanning=command==='ble';
+ if(command==='wake'){
+   const token=wakeToken;const deadline=performance.now()+Math.max(30000,(Number($('poll').value)+5)*1000);button.disabled=true;
+   try{while(token===wakeToken&&performance.now()<deadline){try{await send('wake');return}catch(e){await new Promise(r=>setTimeout(r,150))}}log(token===wakeToken?'Wake timed out':'Wake cancelled')}finally{button.disabled=false}
+ }else await safe(command);
+};
+$('hold').onpointerdown=e=>{if(!connected)return; e.preventDefault();$('hold').setPointerCapture(e.pointerId);holding=true;inhibit=false};
+for(const event of ['pointerup','pointercancel','lostpointercapture'])$('hold').addEventListener(event,()=>{if(holding)stop()});
+window.addEventListener('blur',()=>{if(endpoint&&(holding||gameHolding||wasDriving))stop()});
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&endpoint&&(holding||gameHolding||wasDriving))stop()});
+window.addEventListener('pagehide',()=>{if(endpoint&&(holding||gameHolding||wasDriving))fetch('/api/command',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...endpoint,command:'standby'}),keepalive:true}).catch(()=>{})});
+window.addEventListener('keydown',e=>{if(e.code==='Space'&&!['INPUT','TEXTAREA'].includes(e.target.tagName)){e.preventDefault();stop()}});
+$('video').onclick=()=>{if(endpoint)window.open('http://'+endpoint.ip+'/','_blank','noopener')};
+$('commandForm').onsubmit=async e=>{e.preventDefault();holding=false;gameHolding=false;wasDriving=false;inhibit=true;++epoch;++wakeToken;await safe($('command').value)};
+function renderRows(){
+ $('anchors').replaceChildren();$('target').replaceChildren();
+ for(const [index,a] of layout.beacons.entries()){
+  const tr=document.createElement('tr');
+  for(const key of ['id','x','y','rssi1m','exponent']){const td=document.createElement('td');const input=document.createElement('input');input.type='number';input.step=key==='id'?'1':'.1';input.value=a[key];input.setAttribute('aria-label','Beacon '+a.id+' '+key);input.onchange=()=>{a[key]=Number(input.value);layoutDirty=true;estimate=null;draw()};td.append(input);tr.append(td)}
+  const td=document.createElement('td'),button=document.createElement('button');button.textContent='Remove';button.onclick=()=>{layoutDirty=true;estimate=null;layout.beacons.splice(index,1);renderRows();draw()};td.append(button);tr.append(td);$('anchors').append(tr);$('target').add(new Option('Beacon '+a.id,a.id));
+ }
+}
+function poolFromForm(){layout.width=Number($('width').value);layout.height=Number($('height').value);return layout}
+function draw(){
+ if(!layout)return;
+ const c=$('map'),ctx=c.getContext('2d');ctx.clearRect(0,0,c.width,c.height);
+ const w=Number($('width').value),h=Number($('height').value);if(!(w>0&&h>0))return;
+ const scale=Math.min((c.width-100)/w,(c.height-70)/h),ox=(c.width-w*scale)/2,oy=35;
+ ctx.fillStyle='#123b50';ctx.fillRect(ox,oy,w*scale,h*scale);ctx.strokeStyle='#6ca9c5';ctx.strokeRect(ox,oy,w*scale,h*scale);ctx.font='16px system-ui';ctx.fillStyle='#c5e7f5';ctx.fillText(w+' m × '+h+' m',ox,23);
+ for(const a of layout.beacons){ctx.fillStyle=Number($('target').value)===a.id?'#ffd577':'#75dfc7';ctx.beginPath();ctx.arc(ox+a.x*scale,oy+a.y*scale,9,0,Math.PI*2);ctx.fill();ctx.fillText('B'+a.id,ox+a.x*scale+12,oy+a.y*scale+5)}
+ if(estimate?.valid){ctx.strokeStyle='#f5bcf0';ctx.lineWidth=3;ctx.setLineDash([4,4]);ctx.beginPath();ctx.arc(ox+estimate.x*scale,oy+estimate.y*scale,12,0,Math.PI*2);ctx.stroke();ctx.setLineDash([])}
+}
+for(const id of ['width','height','target'])$(id).onchange=()=>{if(id!=='target')layoutDirty=true;estimate=null;draw()};
+$('addBeacon').onclick=()=>{if(layout.beacons.length>=16)return;let id=1;while(layout.beacons.some(a=>a.id===id))id++;layoutDirty=true;estimate=null;layout.beacons.push({id,x:0,y:0,rssi1m:-59,exponent:2});renderRows();draw()};
+async function savePool(){layout=await api('layout',poolFromForm());layoutDirty=false;estimate=null;renderRows();draw();log('Pool and beacon positions saved');return layout}
+$('savePool').onclick=()=>savePool().catch(e=>log(e.message));
+$('scan').onclick=async()=>{await stop();if(await safe('ble')){scanning=true;await safe('beacons')}};
+$('home').onclick=async()=>{const target=Number($('target').value);try{await savePool();$('target').value=target;await stop();const r=await safe('arrival '+$('arrival').value);if(r){scanning=true;await safe('beacon '+target)}}catch(e){log(e.message)}};
+$('findBeacons').onclick=async()=>{try{const found=await api('discover',{port:4211});$('beaconLinks').replaceChildren();for(const b of found){const a=document.createElement('a');a.href='http://'+b.ip+'/';a.target='_blank';a.rel='noopener';a.textContent=b.status;const p=document.createElement('p');p.append(a);$('beaconLinks').append(p)}log(found.length+' Wi-Fi beacon(s) found')}catch(e){log(e.message)}};
+async function poll(){if(!connected||sleeping||pollBusy||document.hidden||driveBusy)return;pollBusy=true;try{
+ const r=await send('status',true);$('status').textContent=r.reply;const mode=(r.reply.match(/control=(\w+)/)||[])[1];for(const b of document.querySelectorAll('[data-cmd]')){b.setAttribute('aria-pressed',String(b.dataset.cmd===mode))}
+ estimate=layoutDirty?null:r.position||null;if(layoutDirty)$('position').textContent='Save changed pool settings to update the position estimate.';if(estimate)$('position').textContent=estimate.valid?'ROUGH RSSI estimate: x='+estimate.x.toFixed(2)+' m, y='+estimate.y.toFixed(2)+' m; range-fit residual '+estimate.residual.toFixed(2)+' m (not an accuracy guarantee).':estimate.reason;draw();
+ }catch(e){estimate=null;draw();$('position').textContent='Fish position unknown — no fresh telemetry';$('connection').textContent='No reply: '+e.message}finally{pollBusy=false}}
+setInterval(poll,1000);
+function frame(now){
+ const gp=Array.from(navigator.getGamepads?.()||[]).find(g=>g?.mapping==='standard');
+ let bias=Number($('bias').value),pressed=false;
+ if(gp){pressed=!!gp.buttons[0]?.pressed;if(gp.buttons[1]?.pressed&&!previousButtons[1])stop();if(!pressed)inhibit=false;gameHolding=pressed&&!inhibit;
+  if(gameHolding){let axis=gp.axes[0]||0;bias=Math.abs(axis)<.15?0:Math.round(axis*100)}previousButtons=gp.buttons.map(b=>b.pressed);
+ }else{if(gameHolding)stop();gameHolding=false;previousButtons=[]}
+ const driving=connected&&!document.hidden&&document.hasFocus()&&(holding||gameHolding);
+ if(driving&&!driveBusy&&now-lastDrive>=120){driveBusy=true;lastDrive=now;const current=epoch;const sign=$('flip').checked?-1:1;
+  // A single outstanding request prevents queued motion after release.
+  send('drive '+$('strength').value+' '+$('freq').value+' '+bias*sign,true).catch(e=>{log(e.message);if(current===epoch)stop()}).finally(()=>{driveBusy=false});
+ }
+ if(wasDriving&&!driving)stop();wasDriving=driving;
+ if(connected)$('connection').textContent=(now-lastReply<2500?'Connected · ':'No recent reply · ')+(gp?'Gamepad ready':'Touch / mouse controls');
+ requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+fetch('/api/layout').then(r=>r.json()).then(data=>{layout=data;$('width').value=data.width;$('height').value=data.height;renderRows();draw()}).catch(e=>log(e.message));
+</script></body></html>

@@ -1,6 +1,8 @@
 # ME134 flapping robot controller (XIAO ESP32S3, PlatformIO)
 
-Wireless state control over Wi-Fi UDP, a Wi-Fi setup portal, adjustable left/right bias, and aggressive power saving.
+Wireless control over Wi-Fi UDP with four modes: Manual, AprilTag, Yellow square, and BLE beacon homing.
+
+See [Steam Deck, beacon and pool setup](STEAM_DECK.md) for the Steam Deck controller, pool dimensions and beacon coordinates, shared Wi-Fi setup, C6 firmware builds, and Android updates.
 
 ## Build / flash
 
@@ -83,18 +85,19 @@ One stroke is IN1 ("left" stroke), the other IN2 ("right" stroke). In `time` mod
 - Deep-sleep polling with cached BSSID/channel and static IP for ~sub-second reconnects
 - Web server and AP exist only while the portal is open
 
-## Control modes: UDP / yellow square / AprilTag
+## Control modes: Manual / yellow square / AprilTag / BLE
 
 Switch at will with a UDP command, the buttons on the video pages, or the **Control mode** card in the Android app:
 
 | Mode | Command | Camera | What drives the tail |
 |---|---|---|---|
-| UDP sender | `udp` | **off** (lowest power) | you: `flap`, `standby`, `sleep`, `wake`, bias, strength, freq |
+| Manual | `udp` | **off** (lowest power) | you: `flap`, `standby`, `sleep`, `wake`, bias, strength, freq |
 | Yellow square | `yellow` (or `track`, `5`) | on, locked | size of the yellow square |
 | AprilTag | `tag` (`6`) | on | ID of the tag in view |
+| BLE | `ble`, then `beacon N` | off | Experimental signal-strength homing toward beacon N |
 
 Any manual command (`flap`, `standby`, `sleep`, ...) also leaves a camera mode and switches the camera off.
-`status` reports `control=udp|yellow|tag`. `boot udp|yellow|tag` then `save` picks the mode a power-up starts in.
+`status` reports `control=manual|yellow|tag|ble`. `boot udp|yellow|tag` then `save` picks the mode a power-up starts in.
 
 ## Milestone 6/7: camera modes (XIAO ESP32S3 Sense, OV3660)
 
@@ -105,11 +108,7 @@ Pick the mode a power-up starts with `boot standby|track|tag` then `save` (defau
 
 **`track` (5), yellow square.** Tail frequency falls linearly from `fmax` (square just visible, `min` % of the view)
 to `fmin` at `slowarea` % (default 10), stays slow up to `stoparea` % (default 50) and then the tail stops completely.
-No square for 0.4 s also stops it. Detection is hue-based; `calibrate` fits it to your lighting with the square centred.
-*Camera lock:* exposure and gain are fixed, and white balance freezes ~1.5 s after start, so lighting changes can't
-shift the square's hue. `unlock` returns white balance, exposure and gain to automatic, `lock` freezes them again at
-their current values. `whitecal` (white paper, centred) sets manual white-balance gains; `wb auto` frees only white balance.
-Other commands: `fmax`, `fmin`, `min`, `slowarea`, `stoparea`, `exposure`, `hue lo hi`, `sat`, `val`, `gains r g b`, `save`.
+No square for 0.5 s also stops it. Detection uses color and square shape, with automatic camera exposure, gain and white balance. Size/rate controls: `fmax`, `fmin`, `min`, `slowarea`, `stoparea`, `save`. `selftest` exercises synthetic detection scenes. Earlier commands such as `calibrate`, `whitecal`, `lock`, `hue` and `gains` are not implemented in this detector.
 
 **`tag` (6), AprilTag tag36h11** (library: raspiduino/apriltag-esp32). Default actions: ID 1 flap, ID 2 turn right,
 ID 3 turn left, ID 4 stop (`tagmap 1 2 3 4`, `-1` = unused). Turning is flapping with a `tagturn` bias (default 60).

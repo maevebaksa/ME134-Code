@@ -3,3 +3,8 @@
 __pycache__/
 dist/
 src/secrets.h
+build-*.log
+tests/*.exe
+android/local.properties
+android/.gradle/
+android/**/build/

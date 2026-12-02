@@ -24,10 +24,10 @@ struct VisionCfg {
 struct TagCfg {
   float   size  = 0.1727f;   // black square edge in metres (the provided PDF prints 6.8 in = 172.7 mm at 100 %)
   float   fx = 520, fy = 520, cx = 320, cy = 240;   // camera intrinsics in pixels, VGA. `calibtag` fits fx/fy.
-  int8_t  idFlap = 1;        // -1 = unused
-  int8_t  idRight = 2;
-  int8_t  idLeft = 3;
-  int8_t  idStop = 4;
+  int16_t idFlap = 1;        // tag36h11 IDs 0..586; -1 = unused
+  int16_t idRight = 2;
+  int16_t idLeft = 3;
+  int16_t idStop = 4;
   int8_t  turnBias = 60;     // |bias| used while turning (0..100)
   uint16_t holdMs = 2500;    // keep the last action this long after the tag is lost, then stop
   float   decimate = 2.0f;   // 2 = good range, 4 = about twice as fast but misses small/far tags

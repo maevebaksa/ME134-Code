@@ -21,6 +21,9 @@
 #include "secrets.h"      // DEFAULT_WIFI_SSID / DEFAULT_WIFI_PASS (not committed; see secrets.example.h)
 #endif
 #include "settings.h"
+#include "networks.h"
+#include "beacons.h"
+#include <math.h>
 #include "motor.h"
 #include "portal.h"
 #include "vision.h"
@@ -32,8 +35,8 @@
 #define LOG(...)
 #endif
 
-enum State : uint8_t { ST_STANDBY, ST_FLAP, ST_SLEEP, ST_TRACK, ST_TAG };
-static const char *const STATE_NAME[] = {"standby", "flap", "sleep", "track", "tag"};
+enum State : uint8_t { ST_STANDBY, ST_FLAP, ST_SLEEP, ST_TRACK, ST_TAG, ST_BEACON };
+static const char *const STATE_NAME[] = {"standby", "flap", "sleep", "track", "tag", "beacon"};
 
 static const uint32_t RTC_MAGIC       = 0xF1A9BEEF;
 static const uint32_t CONNECT_MS      = 15000;   // cold-boot connect timeout before opening the portal
@@ -68,6 +71,14 @@ static AsyncUDP udp;
 static QueueHandle_t q;
 static bool udpUp = false;
 static bool wantSleep = false, wantReboot = false, wantPortal = false;
+static bool remoteDrive = false;
+static uint32_t driveAt = 0;
+static uint8_t targetBeacon = 1;
+static float arrivalRssi = -45, previousRssi = -127;
+static uint32_t homingAt = 0, closeAt = 0;
+static bool havePrevious = false, arrived = false;
+static uint32_t cameraAt = 0;
+static const char *homingStatus = "idle";
 
 // ---------------------------------------------------------------- Wi-Fi
 
@@ -109,25 +120,8 @@ static bool wifiConnect(const char *ssid, const char *pass, const char *sip, con
 }
 
 // Known networks, in priority order: KNOWN_NETWORKS from src/secrets.h, then the one saved via the portal.
-struct Net { const char *ssid, *pass, *ip, *gw, *mask; };   // ip/gw/mask null = DHCP
-
-#ifdef KNOWN_NETWORKS
-static const Net KNOWN[] = KNOWN_NETWORKS;
-static const int NKNOWN = sizeof(KNOWN) / sizeof(KNOWN[0]);
-#else
-static const Net KNOWN[1] = {{"", "", nullptr, nullptr, nullptr}};
-static const int NKNOWN = 0;
-#endif
-static const int MAX_NETS = 12;
-
 static int netList(Net out[MAX_NETS]) {
-  int n = 0;
-  for (int i = 0; i < NKNOWN && n < MAX_NETS - 1; i++)
-    if (KNOWN[i].ssid[0]) out[n++] = KNOWN[i];
-  bool dup = false;
-  for (int i = 0; i < n; i++) dup |= !strcmp(out[i].ssid, cfg.ssid);
-  if (cfg.ssid[0] && !dup) out[n++] = {cfg.ssid, cfg.pass, cfg.useStatic ? cfg.ip : nullptr, cfg.gw, cfg.mask};
-  return n;
+  return networkList(cfg, out);
 }
 
 // Deep-sleep poll: retry whichever network worked last time, using its cached channel/BSSID (no scan).
@@ -168,6 +162,7 @@ static void startUdp() {
   udp.listen(cfg.port);
   udp.onPacket([](AsyncUDPPacket p) {
     Cmd c;
+    if (p.length() >= sizeof(c.text)) { p.print("err command too long"); return; }
     size_t n = min(p.length(), sizeof(c.text) - 1);
     memcpy(c.text, p.data(), n);
     c.text[n] = 0;
@@ -233,6 +228,7 @@ static void tagAction(int act) { postInternal(2, act); }
 
 static void applyVisionHz(float hz) {
   if (state != ST_TRACK) return;
+  cameraAt = millis();
   if (hz <= 0) { Motor::flapStop(); return; }
   Tune t = cfg.tune;                          // strength / bias come from the user, rate from the camera
   t.freq = hz;
@@ -243,6 +239,7 @@ static void applyVisionHz(float hz) {
 // AprilTag actions: stop / flap straight / turn left / turn right (turning = flapping with a bias).
 static void applyTagAction(int act) {
   if (state != ST_TAG) return;
+  cameraAt = millis();
   if (act == Tags::ACT_STOP) { Motor::flapStop(); return; }
   Tune t = cfg.tune;
   t.bias = act == Tags::ACT_LEFT ? -cfg.tag.turnBias : act == Tags::ACT_RIGHT ? cfg.tag.turnBias : 0;
@@ -252,6 +249,9 @@ static void applyTagAction(int act) {
 
 // Camera modes need bandwidth and CPU: radio always on at full power, 240 MHz. Undone on exit.
 static bool enterCam(State s) {
+  esp_pm_config_t pm = {};
+  pm.max_freq_mhz = 240; pm.min_freq_mhz = 240; pm.light_sleep_enable = false;
+  esp_pm_configure(&pm);
   setCpuFrequencyMhz(240);
   WiFi.setSleep(false);
   WiFi.setTxPower(WIFI_POWER_19_5dBm);
@@ -261,28 +261,40 @@ static bool enterCam(State s) {
   WiFi.setTxPower(WIFI_POWER_11dBm);
   applyWifiPs();
   setCpuFrequencyMhz(80);
+  enablePowerSave();
   return false;
 }
 
 static void leaveCam(State s) {
+  Motor::flapStop(); // stop before waiting for camera/detector tasks to finish
   if (s == ST_TRACK) Vision::end(); else Tags::end();
   Motor::flapStop();
   WiFi.setTxPower(WIFI_POWER_11dBm);
   applyWifiPs();
   setCpuFrequencyMhz(80);
+  enablePowerSave();
 }
 
 static bool setState(State s) {
+  remoteDrive = false;
   if (s == state) return true;
   if (state == ST_FLAP) Motor::flapStop();
+  if (state == ST_BEACON) { Motor::flapStop(); Beacons::end(); homingStatus = "idle"; }
   if (camMode(state)) leaveCam(state);
+  if (s == ST_BEACON) {
+    if (!Beacons::begin()) { state = ST_STANDBY; return false; }
+    havePrevious = false; arrived = false; closeAt = 0; homingAt = 0;
+    homingStatus = "waiting";
+  }
   if (s == ST_FLAP) Motor::flapStart(cfg.tune);
   if (camMode(s) && !enterCam(s)) { state = ST_STANDBY; return false; }
+  cameraAt = millis();
   state = s;
   return true;
 }
 
 [[noreturn]] static void goSleep() {
+  Beacons::end();
   if (camMode(state)) leaveCam(state);
   Motor::flapStop();
   state = ST_SLEEP;
@@ -311,7 +323,9 @@ static String statusLine() {
            WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0,
            WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "-");
   String s(b);
-  s += String(" control=") + (state == ST_TRACK ? "yellow" : state == ST_TAG ? "tag" : "udp");
+  s += String(" control=") + (state == ST_TRACK ? "yellow" : state == ST_TAG ? "tag" : state == ST_BEACON ? "ble" : "manual");
+  s += " target=" + String(targetBeacon) + " homing=" + homingStatus + " arrival=" + String(arrivalRssi, 1);
+  s += " " + Beacons::status();
   s += " heap=" + String(ESP.getFreeHeap() / 1024) + "k/" + String(ESP.getMaxAllocHeap() / 1024) + "k psram=" +
        String(ESP.getFreePsram() / 1024) + "k";
   if (state == ST_TRACK) {
@@ -347,6 +361,54 @@ static String handle(String s) {
   String arg = sp < 0 ? "" : s.substring(sp + 1);
   arg.trim();
   float v = arg.toFloat();
+
+  // Atomic, expiring manual control: stale/missing packets cannot leave the tail running.
+  if (cmd == "drive") {
+    int strength, bias; float hz; char extra;
+    if (sscanf(arg.c_str(), "%d %f %d %c", &strength, &hz, &bias, &extra) != 3 ||
+        strength < 0 || strength > 100 || !isfinite(hz) || hz < .2f || hz > 20 || bias < -100 || bias > 100)
+      return "err usage: drive <0..100> <0.2..20 Hz> <-100..100>";
+    cfg.tune.strength = strength; cfg.tune.freq = hz; cfg.tune.bias = bias;
+    setState(strength ? ST_FLAP : ST_STANDBY);
+    tuneChanged(); remoteDrive = strength != 0; driveAt = millis();
+    return "ok drive";
+  }
+  if (cmd == "beacons") {
+    if (state != ST_BEACON) return "err select ble mode first";
+    if (!Beacons::begin()) return "err BLE scan failed";
+    return Beacons::status();
+  }
+  if (cmd == "ble") {
+    if (state == ST_BEACON) {
+      Motor::flapStop(); targetBeacon = 0; havePrevious = false; arrived = false; closeAt = 0;
+      homingStatus = "idle";
+      return "ok BLE mode (select beacon to swim)";
+    }
+    targetBeacon = 0;
+    return setState(ST_BEACON) ? "ok BLE mode (select beacon to swim)" : "err BLE scan failed";
+  }
+  if (cmd == "beacon") {
+    int id; char extra;
+    if (sscanf(arg.c_str(), "%d %c", &id, &extra) != 1 || id < 1 || id > 16)
+      return "err usage: beacon <1..16>";
+    if (state == ST_BEACON) {
+      // UDP retries must not tear down BLE or reset an ongoing approach.
+      if (targetBeacon != id || arrived) {
+        Motor::flapStop(); targetBeacon = id; havePrevious = false; arrived = false;
+        closeAt = 0; homingAt = 0; homingStatus = "waiting";
+      }
+      return "ok beacon homing (experimental RSSI)";
+    }
+    targetBeacon = id;
+    return setState(ST_BEACON) ? "ok beacon homing (experimental RSSI)" : "err BLE scan failed";
+  }
+  if (cmd == "arrival") {
+    float threshold; char extra;
+    if (sscanf(arg.c_str(), "%f %c", &threshold, &extra) != 1 || !isfinite(threshold) || threshold < -100 || threshold > -20)
+      return "err usage: arrival <-100..-20 dBm>";
+    arrivalRssi = threshold;
+    return "ok arrival threshold (RAM only)";
+  }
 
   if (cmd == "1" || cmd == "flap")                          { setState(ST_FLAP);    return "ok flap"; }
   if (cmd == "2" || cmd == "standby" || cmd == "stop")      { setState(ST_STANDBY); return "ok standby"; }
@@ -390,6 +452,8 @@ static String handle(String s) {
   if (cmd == "tagmap") {                                      // tagmap <flap> <right> <left> <stop>   (-1 = unused)
     int f, r, l, s2;
     if (sscanf(arg.c_str(), "%d %d %d %d", &f, &r, &l, &s2) != 4) return "err usage: tagmap <flap> <right> <left> <stop>";
+    if (f < -1 || f > 586 || r < -1 || r > 586 || l < -1 || l > 586 || s2 < -1 || s2 > 586)
+      return "err tag IDs must be -1 or 0..586";
     cfg.tag.idFlap = f; cfg.tag.idRight = r; cfg.tag.idLeft = l; cfg.tag.idStop = s2;
     Tags::setParams(cfg.tag);
     return "ok tag IDs: flap " + String(f) + ", right " + String(r) + ", left " + String(l) + ", stop " + String(s2);
@@ -451,6 +515,7 @@ static void reply(const Cmd &c, const String &r) {
 }
 
 static void openPortal() {
+  remoteDrive = false; Beacons::end();
   if (camMode(state)) leaveCam(state);
   Motor::flapStop();
   state = ST_STANDBY;
@@ -480,6 +545,9 @@ static void process(const Cmd &c) {
 // (The portal closes itself after 5 min and the robot deep-sleeps and retries.)
 static uint32_t linkDownSince = 0;
 static void checkLink() {
+  if ((remoteDrive || state == ST_BEACON) && WiFi.status() != WL_CONNECTED) {
+    setState(ST_STANDBY); homingStatus = "wifi_lost";
+  }
   if (state != ST_STANDBY || WiFi.status() == WL_CONNECTED) { linkDownSince = 0; return; }
   if (!linkDownSince) linkDownSince = millis();
   else if (millis() - linkDownSince > LINK_LOST_MS) { linkDownSince = 0; LOG("link lost, opening portal\n"); openPortal(); }
@@ -565,10 +633,39 @@ void loop() {
   }
 
   uint32_t w = Motor::msToNext();
+  if (remoteDrive || state == ST_BEACON || camMode(state)) w = min(w, (uint32_t)50);
   Cmd c;
   // Blocks (and lets the CPU light-sleep) until a packet arrives or the next stroke edge.
   // (idle wake-up every 10 s only to check the Wi-Fi link)
   if (xQueueReceive(q, &c, w == UINT32_MAX ? pdMS_TO_TICKS(10000) : pdMS_TO_TICKS(w)) == pdTRUE) process(c);
   checkLink();
+  if (remoteDrive && millis() - driveAt > 750) setState(ST_STANDBY);
+  if (camMode(state) && millis() - cameraAt > (state == ST_TRACK ? 1000u : (uint32_t)cfg.tag.holdMs)) Motor::flapStop();
+  if (state == ST_BEACON && millis() - homingAt >= 100) {
+    float rssi; uint32_t age;
+    if (!targetBeacon) { Motor::flapStop(); homingStatus = "idle"; }
+    else if (!Beacons::reading(targetBeacon, rssi, age)) {
+      Motor::flapStop(); havePrevious = false; closeAt = 0; homingStatus = "signal_lost";
+    } else if (arrived) {
+      Motor::flapStop(); homingStatus = "arrived";
+    } else if (rssi >= arrivalRssi) {
+      Motor::flapStop(); homingStatus = "checking_arrival";
+      if (age > 500) closeAt = 0; // a single old sample cannot confirm arrival
+      else {
+        if (!closeAt) closeAt = millis();
+        if (millis() - closeAt >= 2000) { arrived = true; homingStatus = "arrived"; }
+      }
+    } else {
+      closeAt = 0;
+      // One antenna cannot measure bearing. Probe forward, curve when signal worsens.
+      if (!havePrevious || millis() - homingAt >= 1500) {
+        Tune t = cfg.tune;
+        t.bias = havePrevious && rssi < previousRssi - 1.5f ? 65 : 0;
+        previousRssi = rssi; havePrevious = true; homingAt = millis();
+        if (Motor::running()) Motor::setTune(t); else Motor::flapStart(t);
+        homingStatus = t.bias ? "searching" : "approaching";
+      }
+    }
+  }
   Motor::service();
 }
