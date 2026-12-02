@@ -135,6 +135,7 @@ class Station:
         self.focused = True
         self.editing = False
         self.pending = None
+        self.armed = False
         self.pending_until = 0
         self.video = None
         self.video_key = None
@@ -191,6 +192,7 @@ class Station:
     def stop(self):
         self.wake_until = 0
         self.pending = None
+        self.armed = False
         self.must_release = True
         self.driving = False
         # Zero first, then leave any autonomous mode. Repeat on exit.
@@ -240,14 +242,28 @@ class Station:
                 continue
             self.last_reply = now
             if msg.startswith("state="):
+                first = not self.status
                 self.status = parse_status(msg)
-                if self.pending and self.status.get("control") == self.pending:
+                if first:
+                    try:
+                        self.limit = int(clamp(int(self.status["strength"]),0,100))
+                        self.freq = clamp(float(self.status["freq"]),.2,20)
+                    except (KeyError, ValueError):
+                        pass
+                if self.pending and (self.status.get("control") == self.pending or
+                                     self.status.get("state") == self.pending):
+                    self.armed = self.pending in MODES
                     self.pending = None
                     self.must_release = True
+                if self.status.get("control") not in MODES:
+                    self.armed = False
                 if self.wake_until and self.status.get("state") != "sleep":
                     self.wake_until = 0
             elif msg.startswith("ok awake"):
                 self.wake_until = 0
+            elif msg.startswith("ok sleep"):
+                self.pending = None
+                self.armed = False
             if not msg.startswith(("state=", "ok drive")):
                 self.note("< "+msg[:130])
 
@@ -329,10 +345,11 @@ class Station:
         self.power = throttle(self.pad.get_axis(pg.CONTROLLER_AXIS_TRIGGERRIGHT)/32767,self.limit)
         online = now-self.last_reply < 1.25
         allowed = (self.focused and not self.editing and not self.must_release and online
-                   and not self.pending and not self.wake_until and self.status.get("control") in MODES
+                   and self.armed and not self.pending and not self.wake_until and self.status.get("control") in MODES
                    and "RIGHTSHOULDER" in pressed and self.power > 0)
         if not online:
             self.must_release = True
+            self.armed = False
         if allowed and now-self.last_drive >= .10:
             self.send(f"drive {self.bias} {self.power}")
             self.last_drive = now
@@ -423,10 +440,10 @@ class Station:
         self.txt(f"Max strength   {self.limit}%  (D-pad ← →)",870,432,25)
         self.txt(f"Frequency       {self.freq:.1f} Hz  (D-pad ↑ ↓)",870,466,25)
         self.button("Flip steering: "+("ON" if self.flip else "OFF"),(870,500,366,40),self.toggle_flip)
-        self.button("Save tuning",(870,548,176,44),lambda:self.send("save"))
+        self.button("Save tuning",(870,548,176,44),lambda:self.send("save") if not self.driving else None)
         self.button("Sleep",(1054,548,182,44),lambda:self.mode("sleep"))
         self.box((24,632,1232,144))
-        self.txt(f"Gamepad: {'connected' if self.pad else 'not detected'}  |  {control}  |  RSSI {self.status.get('rssi','?')} dBm",36,644,29)
+        self.txt(f"Gamepad: {'connected' if self.pad else 'not detected'}  |  {control}  |  {'armed' if self.armed else 'not armed'}  |  RSSI {self.status.get('rssi','?')} dBm",36,644,29)
         self.txt(f"Hold RB + squeeze RT to swim   |   Left stick steer {self.bias:+d}   |   throttle {self.power}%   |   {'DRIVING' if self.driving else 'STOPPED'}",36,677,25,ACCENT if self.driving else MUTED)
         if self.found:
             for i,(addr,data) in enumerate(list(self.found.items())[:4]):
