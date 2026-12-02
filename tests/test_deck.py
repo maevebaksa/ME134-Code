@@ -7,14 +7,65 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from deck_server import Bridge, DEFAULT_LAYOUT, estimate_position, exchange, parse_readings, validate_layout
+from deck_server import Bridge, DEFAULT_LAYOUT, PositionTracker, capture_calibration, fit_calibration, estimate_position, exchange, parse_readings, validate_layout
 
 
 class PoolTests(unittest.TestCase):
+    def test_capture_freshness_and_statistics(self):
+        with patch('deck_server.time.sleep'), patch('deck_server.time.monotonic', side_effect=[i*.25 for i in range(24)]), patch('deck_server.exchange', return_value='beacons=1:-60:0'):
+            result = capture_calibration('127.0.0.1', 4210, 1)
+            self.assertEqual(result, {"rssi":-60,"spread":0,"count":24})
+        with patch('deck_server.time.sleep'), patch('deck_server.exchange', return_value='beacons=1:-60:2000'):
+            with self.assertRaises(ValueError): capture_calibration('127.0.0.1', 4210, 1)
+
+    def test_calibration_fit_and_rejection(self):
+        points = [{"distance": d, "rssi": -61-24*math.log10(d), "spread": 1, "count": 20}
+                  for d in (.3, .6, 1.2)]
+        fit = fit_calibration(points)
+        self.assertAlmostEqual(fit["rssi1m"], -61)
+        self.assertAlmostEqual(fit["exponent"], 2.4)
+        for bad in (points[:1], [points[0], points[0]],
+                    [dict(p, spread=9) for p in points],
+                    [dict(p, rssi=-60) for p in points],
+                    [dict(p, count=2) for p in points]):
+            with self.assertRaises(ValueError): fit_calibration(bad)
+
+    def test_tracker_warmup_impulse_and_dropout(self):
+        def readings(x=.7):
+            return {a["id"]: (-59-20*math.log10(math.hypot(x-a["x"], .4-a["y"])), 0)
+                    for a in DEFAULT_LAYOUT["beacons"]}
+        tracker = PositionTracker()
+        self.assertFalse(tracker.update(DEFAULT_LAYOUT, readings(), 0)["valid"])
+        tracker.update(DEFAULT_LAYOUT, readings(), 1)
+        stable = tracker.update(DEFAULT_LAYOUT, readings(), 2)
+        self.assertTrue(stable["valid"])
+        bad = readings(); bad[1] = (-20, 0)
+        impulse = tracker.update(DEFAULT_LAYOUT, bad, 3)
+        self.assertTrue(impulse["valid"])
+        self.assertAlmostEqual(impulse["x"], stable["x"])
+        self.assertFalse(tracker.update(DEFAULT_LAYOUT, {}, 4)["valid"])
+        self.assertFalse(tracker.update(DEFAULT_LAYOUT, readings(), 10)["valid"])
+
+    def test_repeated_packet_does_not_warm_up(self):
+        tracker = PositionTracker()
+        for now in (0, .3, .6):
+            result = tracker.update(DEFAULT_LAYOUT, {i: (-60, now*1000) for i in (1,2,3)}, now)
+            self.assertFalse(result["valid"])
+
+    def test_fourth_noisy_anchor_is_downweighted(self):
+        layout = copy.deepcopy(DEFAULT_LAYOUT)
+        layout["beacons"].append({"id":4,"x":2,"y":1,"rssi1m":-59,"exponent":2})
+        readings = {a["id"]: (-59-20*math.log10(math.hypot(.7-a["x"], .4-a["y"])), 0) for a in layout["beacons"]}
+        readings[4] = (-70, 0)
+        result = estimate_position(layout, readings, {4:.001})
+        self.assertTrue(result["valid"])
+        self.assertLess(math.hypot(result["x"]-.7,result["y"]-.4), .1)
+
     def test_known_position(self):
         layout = validate_layout(DEFAULT_LAYOUT)
         readings = {}
@@ -67,6 +118,12 @@ class PoolTests(unittest.TestCase):
                 request = Request(base+"/api/layout", data=json.dumps(data).encode(), headers={"Content-Type": "application/json"})
                 with urlopen(request) as response: self.assertEqual(json.load(response)["width"], 4)
                 self.assertEqual(json.loads(path.read_text())["width"], 4)
+                points = [{"distance":d,"rssi":-61-24*math.log10(d),"spread":1,"count":20} for d in (.3,.9)]
+                fit_request = Request(base+'/api/calibration/fit',data=json.dumps({"points":points}).encode(),headers={"Content-Type":"application/json"})
+                with urlopen(fit_request) as response: self.assertAlmostEqual(json.load(response)["exponent"],2.4)
+                with patch('deck_server.capture_calibration',return_value={"rssi":-60,"spread":1,"count":20}):
+                    capture_request = Request(base+'/api/calibration/capture',data=json.dumps({"ip":"127.0.0.1","id":1}).encode(),headers={"Content-Type":"application/json"})
+                    with urlopen(capture_request) as response: self.assertEqual(json.load(response)["count"],20)
                 request.add_header("Origin", "http://untrusted.example")
                 with self.assertRaises(HTTPError) as error: urlopen(request)
                 self.assertEqual(error.exception.code, 403)

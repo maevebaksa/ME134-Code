@@ -1,8 +1,9 @@
 #include "beacons.h"
 #include "beacon_protocol.h"
+#include "rssi_filter.h"
 #include <NimBLEDevice.h>
 namespace {
-struct Reading { float rssi = 0; uint32_t at = 0; bool seen = false; } readings[16];
+struct Reading { float rssi = 0; uint32_t at = 0; bool seen = false; RssiFilter filter; } readings[16];
 portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 bool initialized = false;
 class Callbacks : public NimBLEScanCallbacks {
@@ -13,7 +14,7 @@ class Callbacks : public NimBLEScanCallbacks {
     portENTER_CRITICAL(&mux);
     auto &r = readings[id - 1];
     const uint32_t now = millis();
-    r.rssi = !r.seen || now - r.at > 3000 ? d->getRSSI() : .25f * d->getRSSI() + .75f * r.rssi;
+    r.rssi = r.filter.update(d->getRSSI(), now);
     r.at = now; r.seen = true;
     portEXIT_CRITICAL(&mux);
   }

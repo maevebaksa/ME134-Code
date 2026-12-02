@@ -115,6 +115,43 @@ waypoint navigation, collision avoidance, FTM ranging, or a software pool fence.
 Configured coordinates support the map/range estimate; they do not supply the
 missing heading. External visual tracking would be needed for reliable XY path control.
 
+## Filtering and measured-distance calibration
+
+The fish now applies a five-packet median before a time-based RSSI smoother
+(600 ms time constant). This rejects isolated spikes while still following sustained
+signal changes. Reflash the **S3 fish** to get this improvement; C6 beacon firmware
+and the Android app do not need an update for this change.
+
+The Deck independently keeps recent per-beacon readings, rejects readings older
+than 1.5 seconds, and waits for three distinct observations before using an anchor.
+It combines a short median, sample-count/variation/age weighting, a robust range
+fit, and 800 ms X/Y smoothing. Four or more anchors provide redundancy. Grossly
+inconsistent range fits are hidden, and missing telemetry clears the displayed
+position instead of predicting movement. Filtering adds lag; a smooth track is
+still not proof of accuracy. Homing remains onboard RSSI homing, not XY navigation.
+
+On the Deck, open **Beacon calibration** below the existing controls:
+
+1. Connect to the fish and save the correct pool layout and beacon IDs.
+2. Choose a beacon and hold the fish still at a measured antenna-to-antenna
+   distance. Keep the operating antenna height and orientation consistent.
+3. Enter that distance and select **Capture stationary readings**. Swimming stops;
+   BLE mode starts. Allow about 8–16 seconds for settling and collection.
+4. Repeat at three or more distances if possible. Two are the minimum, with the
+   farthest at least twice the nearest; for example 0.3, 0.6 and 0.9 metres.
+5. Select **Fit & save calibration**. The Deck estimates RSSI at one metre and
+   path exponent for that beacon, validates them, and saves them in `pool.json`.
+6. Repeat for each beacon and validate the map at known positions not used for
+   calibration. Recalibrate after changing transmit power or antenna placement.
+
+Each capture needs at least eight fresh readings. Unstable captures, insufficient
+distance separation, implausible fits, and contradictory measurements are rejected.
+Capture variation is measured from firmware-filtered telemetry, not raw packets.
+Captured rows last until page reload/reconnection; fitted settings persist across
+restarts. STOP cancels an in-progress capture and discards it; the read-only collection
+request may finish before the controls unlock. No capture or fit starts homing.
+This is distance-model calibration, not a surveyed XY fingerprint map.
+
 ## Added protocol
 
 | Command | Result |

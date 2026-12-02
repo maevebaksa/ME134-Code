@@ -7,25 +7,29 @@ const calls = [], events = {}, elements = {};
 function element() {
   return {value:'', checked:false, textContent:'', dataset:{}, disabled:false,
     addEventListener(name,fn){this[name]=fn}, setAttribute(){}, append(){},
-    replaceChildren(){}, add(){}, setPointerCapture(){},
+    replaceChildren(){}, add(option){if(!this.value)this.value=option.value}, setPointerCapture(){},
     getContext(){return new Proxy({}, {get:()=>()=>{}})}};
 }
 for (const match of html.matchAll(/id="([^"]+)"/g)) elements[match[1]]=element();
 Object.assign(elements.map,{width:1000,height:360});
 for(const [id,value] of Object.entries({strength:'45',freq:'2.5',bias:'0',arrival:'-45',poll:'10'}))elements[id].value=value;
 const buttons = [...html.matchAll(/data-cmd="([^"]+)"/g)].map(m=>Object.assign(element(),{dataset:{cmd:m[1]}}));
-let gamepad=null, frame;
+let gamepad=null, frame, captureResolve;
 const context = vm.createContext({
   console, Date, Math, Number, String, Array, Promise, Error, setTimeout,
   document:{getElementById:id=>elements[id],querySelectorAll:()=>buttons,createElement:element,
     addEventListener:(name,fn)=>events[name]=fn,hasFocus:()=>true,hidden:false},
   window:{addEventListener:(name,fn)=>events[name]=fn,open(){}},
   navigator:{getGamepads:()=>[gamepad]},performance:{now:()=>1000},
-  localStorage:{getItem:()=>null,setItem(){}},Option:function(){},
+  localStorage:{getItem:()=>null,setItem(){}},Option:function(label,value){this.value=String(value)},
   requestAnimationFrame:fn=>frame=fn,setInterval(){},
   fetch:async(path,options)=>{
     if(!options)return {json:async()=>({width:2,height:1,beacons:[{id:1,x:0,y:0,rssi1m:-59,exponent:2}]})};
-    const body=JSON.parse(options.body);calls.push(body.command);
+    const body=JSON.parse(options.body);
+    if(path==='/api/calibration/capture')return new Promise(resolve=>{captureResolve=()=>resolve({ok:true,json:async()=>({rssi:-50,spread:1,count:20})})});
+    if(path==='/api/calibration/fit')return {ok:true,json:async()=>({rssi1m:-61,exponent:2.4,residual:.5})};
+    if(path==='/api/layout')return {ok:true,json:async()=>body};
+    calls.push(body.command);
     return {ok:true,json:async()=>({reply:body.command==='status'?'state=standby control=manual beacons=':'ok '+body.command})};
   }
 });
@@ -48,5 +52,20 @@ const settle=()=>new Promise(resolve=>setImmediate(resolve));
   assert.equal(calls.length,asleepCalls,'Telemetry must not keep waking a sleeping fish');
   await buttons.find(b=>b.dataset.cmd==='wake').onclick();await vm.runInContext('poll()',context);await settle();
   assert.equal(calls.at(-1),'status');
+  elements.calDistance.value='.3';
+  const capture=elements.calCapture.onclick();await settle();await settle();
+  assert.equal(calls.at(-1),'ble');
+  gamepad={mapping:'standard',axes:[.5],buttons:[{pressed:true},{pressed:false}]};
+  const during=calls.length;frame(5000);await settle();assert.equal(calls.length,during,'Calibration inhibits gamepad swimming');
+  await buttons.find(b=>b.dataset.cmd==='tag').onclick();assert.equal(calls.length,during,'Calibration inhibits mode changes');
+  await elements.stop.onclick();captureResolve();await capture;
+  assert.match(elements.calStatus.textContent,/cancelled/);
+  assert.equal(vm.runInContext('Object.keys(calibrationPoints).length',context),0);
+  const completed=elements.calCapture.onclick();await settle();await settle();captureResolve();await completed;
+  assert.equal(vm.runInContext('calibrationPoints[1].length',context),1);
+  await elements.calApply.onclick();
+  assert.equal(vm.runInContext('layout.beacons[0].rssi1m',context),-61);
+  assert.match(elements.calStatus.textContent,/Saved beacon 1/);
   console.log('Gamepad drive/release, mode transition, camera focus, disconnect and sleep/wake checks passed');
+  console.log('Calibration capture, motion inhibition, cancellation and saved fit checks passed');
 })().catch(error=>{console.error(error);process.exitCode=1});

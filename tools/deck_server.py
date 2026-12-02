@@ -4,6 +4,8 @@ import argparse
 import ipaddress
 import json
 import math
+import statistics
+from collections import deque
 from pathlib import Path
 import socket
 import threading
@@ -43,7 +45,7 @@ def validate_layout(data):
     return {"width": width, "height": height, "beacons": anchors}
 
 
-def estimate_position(layout, readings):
+def estimate_position(layout, readings, quality=None):
     """Least-squares radio-range estimate, never a measured pose or heading."""
     anchors = []
     for a in layout["beacons"]:
@@ -51,23 +53,129 @@ def estimate_position(layout, readings):
         if r is None or r[1] >= 3000:
             continue
         distance = 10 ** ((a["rssi1m"] - r[0]) / (10 * a["exponent"]))
-        anchors.append((a["x"], a["y"], distance))
+        weight = (quality or {}).get(a["id"], 1) / (1 + r[1]/500)
+        anchors.append((a["x"], a["y"], distance, weight))
     if len(anchors) < 3:
         return {"valid": False, "reason": "Need 3 fresh, non-collinear beacons"}
-    x0, y0, d0 = anchors[0]
     aa = ab = bb = ac = bc = 0.0
-    for x, y, d in anchors[1:]:
-        a, b = 2 * (x - x0), 2 * (y - y0)
-        c = d0*d0 - d*d + x*x + y*y - x0*x0 - y0*y0
-        aa += a*a; ab += a*b; bb += b*b; ac += a*c; bc += b*c
+    # All pairs avoid making one noisy reference beacon dominate the solution.
+    for i, (x0, y0, d0, w0) in enumerate(anchors):
+        for x, y, d, w in anchors[i+1:]:
+            a, b = 2 * (x - x0), 2 * (y - y0)
+            c = d0*d0 - d*d + x*x + y*y - x0*x0 - y0*y0
+            weight = w*w0/(w+w0)
+            aa += weight*a*a; ab += weight*a*b; bb += weight*b*b
+            ac += weight*a*c; bc += weight*b*c
     det = aa*bb - ab*ab
     if det <= 1e-8 * max(aa*bb, 1):
         return {"valid": False, "reason": "Beacon positions are collinear"}
     x, y = (ac*bb - bc*ab)/det, (bc*aa - ac*ab)/det
-    residual = math.sqrt(sum((math.hypot(x-ax, y-ay)-d)**2 for ax, ay, d in anchors)/len(anchors))
+    # Robust, weighted range fit: large residuals have bounded influence.
+    for _ in range(12):
+        aa = ab = bb = ac = bc = 0.0
+        for ax, ay, d, weight in anchors:
+            distance = max(.001, math.hypot(x-ax, y-ay))
+            error = distance-d
+            weight *= min(1, .25/max(abs(error), .001))
+            a, b = (x-ax)/distance, (y-ay)/distance
+            aa += weight*a*a; ab += weight*a*b; bb += weight*b*b
+            ac += weight*a*error; bc += weight*b*error
+        det = aa*bb-ab*ab
+        if det < 1e-12: break
+        dx, dy = (ac*bb-bc*ab)/det, (bc*aa-ac*ab)/det
+        step = max(1, math.hypot(dx, dy)/.5)
+        x -= dx/step; y -= dy/step
+        if math.hypot(dx, dy) < .0001: break
+    residual = math.sqrt(sum(w*(math.hypot(x-ax, y-ay)-d)**2 for ax, ay, d, w in anchors)/sum(a[3] for a in anchors))
+    if residual > max(.25, math.hypot(layout["width"], layout["height"])*.2):
+        return {"valid": False, "reason": "Beacon ranges disagree; recalibrate or reposition antennas", "residual": residual}
     if not 0 <= x <= layout["width"] or not 0 <= y <= layout["height"]:
         return {"valid": False, "reason": "RSSI estimate is outside the pool", "residual": residual}
     return {"valid": True, "x": x, "y": y, "residual": residual, "anchors": len(anchors)}
+
+
+class PositionTracker:
+    """Per-robot recent sample quality and time-based XY smoothing; no dead reckoning."""
+    def __init__(self):
+        self.history = {}
+        self.position = None
+        self.at = 0
+
+    def update(self, layout, readings, now=None):
+        now = time.monotonic() if now is None else now
+        filtered, quality = {}, {}
+        for identity, (rssi, age) in readings.items():
+            if age >= 1500: continue
+            samples = self.history.setdefault(identity, deque(maxlen=8))
+            while samples and now-samples[0][0] > 5: samples.popleft()
+            observed = now-age/1000
+            # Repeated polling of an old packet must not increase confidence.
+            if not samples or observed > samples[-1][0]+.05:
+                samples.append((observed, rssi))
+            if len(samples) < 3: continue
+            values = [s[1] for s in samples]
+            spread = statistics.pstdev(values)
+            quality[identity] = min(1, len(values)/5)/(1+(spread/3)**2)
+            filtered[identity] = (statistics.median(values[-3:]), age)
+        result = estimate_position(layout, filtered, quality)
+        if not result["valid"]:
+            self.position = None
+            return result
+        if self.position is not None and 0 < now-self.at < 3:
+            # Short smoothing, not a claimed physical speed/accuracy bound.
+            alpha = 1-math.exp(-(now-self.at)/.8)
+            result["x"] = self.position[0]+alpha*(result["x"]-self.position[0])
+            result["y"] = self.position[1]+alpha*(result["y"]-self.position[1])
+        self.position = result["x"], result["y"]
+        self.at = now
+        result["filtered"] = True
+        return result
+
+
+def fit_calibration(points):
+    """Fit RSSI = RSSI_1m - 10*n*log10(distance), using measured stationary samples."""
+    if not 2 <= len(points) <= 30:
+        raise ValueError("Capture 2–30 distances for this beacon")
+    rows = []
+    for p in points:
+        distance = finite(p["distance"], .15, 100)
+        rssi = finite(p["rssi"], -127, -1)
+        spread = finite(p["spread"], 0, 30)
+        count = finite(p["count"], 8, 100)
+        if spread > 6: raise ValueError("Signal varied too much; repeat the capture")
+        rows.append((math.log10(distance), rssi, count/(1+spread*spread)))
+    if max(r[0] for r in rows)-min(r[0] for r in rows) < math.log10(2):
+        raise ValueError("Use distances at least 2× apart, such as 0.3 m and 0.9 m")
+    total = sum(r[2] for r in rows)
+    xbar = sum(x*w for x, y, w in rows)/total
+    ybar = sum(y*w for x, y, w in rows)/total
+    slope = sum(w*(x-xbar)*(y-ybar) for x, y, w in rows)/sum(w*(x-xbar)**2 for x, y, w in rows)
+    intercept, exponent = ybar-slope*xbar, -slope/10
+    if not -120 <= intercept <= -10 or not 1 <= exponent <= 6:
+        raise ValueError("Measurements do not fit a usable distance model; try different positions/orientation")
+    residual = math.sqrt(sum(w*(y-intercept-slope*x)**2 for x, y, w in rows)/total)
+    if residual > 4: raise ValueError("Calibration points disagree; repeat noisy captures")
+    return {"rssi1m": intercept, "exponent": exponent, "residual": residual}
+
+
+def capture_calibration(ip, port, identity):
+    values, observed_at = [], -math.inf
+    # Allow firmware median/EMA to settle after the fish was moved.
+    time.sleep(2)
+    for _ in range(24):
+        try:
+            reading = parse_readings(exchange(ip, port, "beacons")).get(identity)
+            now = time.monotonic()
+            if reading and reading[1] < 500 and now-reading[1]/1000 > observed_at+.05:
+                values.append(reading[0]); observed_at = now-reading[1]/1000
+        except socket.timeout:
+            pass
+        time.sleep(.25)
+    if len(values) < 8: raise ValueError("Too few fresh samples; check BLE mode and antenna placement")
+    center = statistics.median(values)
+    spread = statistics.pstdev(values)
+    if spread > 6: raise ValueError("Signal is unstable; hold the fish still and repeat")
+    return {"rssi": center, "spread": spread, "count": len(values)}
 
 
 def parse_readings(status):
@@ -126,6 +234,8 @@ class Bridge(ThreadingHTTPServer):
         super().__init__(address, Handler)
         self.config_path = config_path
         self.lock = threading.Lock()
+        self.trackers = {}
+        self.capture_lock = threading.Lock()
         self.layout = validate_layout(DEFAULT_LAYOUT)
         if config_path.exists():
             self.layout = validate_layout(json.loads(config_path.read_text()))
@@ -171,7 +281,24 @@ class Handler(BaseHTTPRequestHandler):
                 result = {"reply": reply}
                 if "beacons=" in reply:
                     with self.server.lock:
-                        result["position"] = estimate_position(self.server.layout, parse_readings(reply))
+                        key = (robot_address(data["ip"]), port)
+                        if key not in self.server.trackers:
+                            if len(self.server.trackers) >= 16: self.server.trackers.clear()
+                            self.server.trackers[key] = PositionTracker()
+                        result["position"] = self.server.trackers[key].update(self.server.layout, parse_readings(reply))
+            elif self.path == "/api/calibration/capture":
+                identity = finite(data["id"], 1, 16)
+                if identity != int(identity): raise ValueError("Expected an integer beacon ID")
+                ip = robot_address(data["ip"])
+                port = int(finite(data.get("port", 4210), 1024, 65535))
+                if not self.server.capture_lock.acquire(blocking=False):
+                    raise ValueError("Another capture is already running")
+                try:
+                    result = capture_calibration(ip, port, int(identity))
+                finally:
+                    self.server.capture_lock.release()
+            elif self.path == "/api/calibration/fit":
+                result = fit_calibration(data["points"])
             elif self.path == "/api/discover":
                 result = discover(int(finite(data.get("port", 4210), 1024, 65535)))
             elif self.path == "/api/layout":
@@ -182,6 +309,7 @@ class Handler(BaseHTTPRequestHandler):
                     temporary.write_text(json.dumps(layout, indent=2))
                     temporary.replace(self.server.config_path)
                     self.server.layout = layout
+                    self.server.trackers.clear()
                 result = layout
             else:
                 self.respond(404, {"error": "Not found"}); return

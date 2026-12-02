@@ -11,12 +11,19 @@
 <table><thead><tr><th>ID</th><th>X (m)</th><th>Y (m)</th><th>RSSI at 1 m</th><th>Path exponent</th><th></th></tr></thead><tbody id="anchors"></tbody></table>
 <div class="row"><label>Destination <select id="target"></select></label><label>Arrival RSSI (dBm) <input id="arrival" type="number" min="-100" max="-20" value="-45"></label><button class="go" id="home">Swim toward beacon</button><button id="cancel">Cancel homing</button></div><p class="hint">Experimental signal-strength homing; no measured heading or collision avoidance. The pool map does not enforce a physical boundary. Calibrate arrival RSSI at your desired stopping distance. At least 3 non-collinear beacons are needed for a rough XY estimate.</p><canvas id="map" width="1000" height="360"></canvas><p id="position">Fish position unknown.</p><div id="beaconLinks"></div></section>
 <section><h2>Advanced commands</h2><p class="hint">Full firmware command access, including camera calibration, tag mapping, boot mode and power settings. Send “save” to persist supported tuning.</p><form id="commandForm" class="row"><input id="command" maxlength="63" placeholder="tagmap 1 2 3 4" aria-label="Firmware command"><button>Send</button></form><details><summary>Command reference</summary><p>boot udp|yellow|tag · ps 0|1|2 · mode time|amp · fmax/fmin Hz · min/slowarea/stoparea % · tagsize cm · calibtag cm · intrinsics fx fy cx cy · tagmap flap right left stop · tagturn bias · taghold ms · tagdecimate N · tagflip 0|1 · status · selftest · save</p></details></section><section><h2>Command log</h2><div id="log"></div></section></div>
+<section><h2>Beacon calibration</h2>
+<p class="hint">Save the pool layout first. Select a beacon, hold the fish still at a measured antenna-to-antenna distance, then capture. Repeat at 3 or more distances if possible (at least 2, with the farthest at least twice the nearest). Keep antennas at their normal operating height and orientation. Each capture takes about 8–16 seconds, including settling. Calibration stops swimming and uses BLE mode.</p>
+<div class="row"><label>Beacon <select id="calBeacon"></select></label><label>Measured distance (m) <input id="calDistance" type="number" min=".15" max="100" step=".05" value=".3"></label><button id="calCapture">Capture stationary readings</button><button id="calApply">Fit & save calibration</button><button id="calClear">Clear captures for beacon</button></div>
+<p id="calStatus" role="status" aria-live="polite">Captured measurements stay in this page until reload. Fitted settings are saved on this Deck.</p>
+<table><thead><tr><th>Distance</th><th>Median RSSI</th><th>Variation</th><th>Samples</th><th></th></tr></thead><tbody id="calRows"></tbody></table>
+<p class="hint">These settings improve the rough X/Y map; they do not change the fish's arrival threshold or provide heading. Recalibrate after moving antennas or changing beacon transmit power. Variation reflects filtered telemetry, not raw radio noise.</p></section>
 <script>
 'use strict';
 const $=id=>document.getElementById(id);
 let sleeping=false, connected=false, endpoint=null, holding=false, gameHolding=false, driveBusy=false, pollBusy=false, scanning=false;
 let layoutDirty=false, layout=null, estimate=null, lastReply=0, lastDrive=0, wasDriving=false, wakeToken=0, previousButtons=[], inhibit=false;
 let epoch=0, commandChain=Promise.resolve();
+let calibrating=false, calibrationToken=0, calibrationPoints={};
 $('ip').value=localStorage.getItem('flapper.ip')||'';
 $('port').value=localStorage.getItem('flapper.port')||4210;
 function log(text){$('log').textContent=(new Date().toLocaleTimeString()+' '+text+'\n'+$('log').textContent).slice(0,6000)}
@@ -28,9 +35,11 @@ async function send(command,quiet=false){
  const promise=commandChain.then(task);commandChain=promise.catch(()=>{});return promise;
 }
 function safe(command){return send(command).catch(e=>{log(e.message);return null})}
-function stop(){holding=false;gameHolding=false;wasDriving=false;inhibit=true;++epoch;++wakeToken;return safe('standby')}
+function stop(){++calibrationToken;holding=false;gameHolding=false;wasDriving=false;inhibit=true;++epoch;++wakeToken;return safe('standby')}
 $('stop').onclick=stop;$('cancel').onclick=stop;
 $('connect').onclick=async()=>{
+ if(calibrating){log('Wait for calibration to finish before changing robots');return}
+ calibrationPoints={};renderCalibration();
  if(endpoint)await stop();
  endpoint={ip:$('ip').value.trim(),port:Number($('port').value)};connected=false;
  const r=await safe('status');if(!r)return;
@@ -44,21 +53,23 @@ $('center').onclick=()=>{$('bias').value=0;$('biasValue').textContent=0};
 $('mode').onchange=()=>safe('mode '+$('mode').value);
 $('setpoll').onclick=()=>safe('poll '+$('poll').value);
 for(const button of document.querySelectorAll('[data-cmd]'))button.onclick=async()=>{
+ if(calibrating){log('Finish calibration or press STOP first');return}
  const command=button.dataset.cmd;holding=false;gameHolding=false;wasDriving=false;++epoch;++wakeToken;inhibit=true;scanning=command==='ble';
  if(command==='wake'){
    const token=wakeToken;const deadline=performance.now()+Math.max(30000,(Number($('poll').value)+5)*1000);button.disabled=true;
    try{while(token===wakeToken&&performance.now()<deadline){try{await send('wake');return}catch(e){await new Promise(r=>setTimeout(r,150))}}log(token===wakeToken?'Wake timed out':'Wake cancelled')}finally{button.disabled=false}
  }else await safe(command);
 };
-$('hold').onpointerdown=e=>{if(!connected)return; e.preventDefault();$('hold').setPointerCapture(e.pointerId);holding=true;inhibit=false};
+$('hold').onpointerdown=e=>{if(!connected||calibrating)return; e.preventDefault();$('hold').setPointerCapture(e.pointerId);holding=true;inhibit=false};
 for(const event of ['pointerup','pointercancel','lostpointercapture'])$('hold').addEventListener(event,()=>{if(holding)stop()});
 window.addEventListener('blur',()=>{if(endpoint&&(holding||gameHolding||wasDriving))stop()});
 document.addEventListener('visibilitychange',()=>{if(document.hidden&&endpoint&&(holding||gameHolding||wasDriving))stop()});
 window.addEventListener('pagehide',()=>{if(endpoint&&(holding||gameHolding||wasDriving))fetch('/api/command',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...endpoint,command:'standby'}),keepalive:true}).catch(()=>{})});
 window.addEventListener('keydown',e=>{if(e.code==='Space'&&!['INPUT','TEXTAREA'].includes(e.target.tagName)){e.preventDefault();stop()}});
 $('video').onclick=()=>{if(endpoint)window.open('http://'+endpoint.ip+'/','_blank','noopener')};
-$('commandForm').onsubmit=async e=>{e.preventDefault();holding=false;gameHolding=false;wasDriving=false;inhibit=true;++epoch;++wakeToken;await safe($('command').value)};
+$('commandForm').onsubmit=async e=>{e.preventDefault();if(calibrating)return;holding=false;gameHolding=false;wasDriving=false;inhibit=true;++epoch;++wakeToken;await safe($('command').value)};
 function renderRows(){
+ const selected=$('calBeacon').value;$('calBeacon').replaceChildren();for(const a of layout.beacons)$('calBeacon').add(new Option('Beacon '+a.id,a.id));if(layout.beacons.some(a=>String(a.id)===selected))$('calBeacon').value=selected;
  $('anchors').replaceChildren();$('target').replaceChildren();
  for(const [index,a] of layout.beacons.entries()){
   const tr=document.createElement('tr');
@@ -78,10 +89,10 @@ function draw(){
 }
 for(const id of ['width','height','target'])$(id).onchange=()=>{if(id!=='target')layoutDirty=true;estimate=null;draw()};
 $('addBeacon').onclick=()=>{if(layout.beacons.length>=16)return;let id=1;while(layout.beacons.some(a=>a.id===id))id++;layoutDirty=true;estimate=null;layout.beacons.push({id,x:0,y:0,rssi1m:-59,exponent:2});renderRows();draw()};
-async function savePool(){layout=await api('layout',poolFromForm());layoutDirty=false;estimate=null;renderRows();draw();log('Pool and beacon positions saved');return layout}
+async function savePool(){if(calibrating)throw Error('Wait for calibration to finish');layout=await api('layout',poolFromForm());layoutDirty=false;estimate=null;renderRows();draw();log('Pool and beacon positions saved');return layout}
 $('savePool').onclick=()=>savePool().catch(e=>log(e.message));
-$('scan').onclick=async()=>{await stop();if(await safe('ble')){scanning=true;await safe('beacons')}};
-$('home').onclick=async()=>{const target=Number($('target').value);try{await savePool();$('target').value=target;await stop();const r=await safe('arrival '+$('arrival').value);if(r){scanning=true;await safe('beacon '+target)}}catch(e){log(e.message)}};
+$('scan').onclick=async()=>{if(calibrating)return;await stop();if(await safe('ble')){scanning=true;await safe('beacons')}};
+$('home').onclick=async()=>{if(calibrating)return;const target=Number($('target').value);try{await savePool();$('target').value=target;await stop();const r=await safe('arrival '+$('arrival').value);if(r){scanning=true;await safe('beacon '+target)}}catch(e){log(e.message)}};
 $('findBeacons').onclick=async()=>{try{const found=await api('discover',{port:4211});$('beaconLinks').replaceChildren();for(const b of found){const a=document.createElement('a');a.href='http://'+b.ip+'/';a.target='_blank';a.rel='noopener';a.textContent=b.status;const p=document.createElement('p');p.append(a);$('beaconLinks').append(p)}log(found.length+' Wi-Fi beacon(s) found')}catch(e){log(e.message)}};
 async function poll(){if(!connected||sleeping||pollBusy||document.hidden||driveBusy)return;pollBusy=true;try{
  const r=await send('status',true);$('status').textContent=r.reply;const mode=(r.reply.match(/control=(\w+)/)||[])[1];for(const b of document.querySelectorAll('[data-cmd]')){b.setAttribute('aria-pressed',String(b.dataset.cmd===mode))}
@@ -94,7 +105,7 @@ function frame(now){
  if(gp){pressed=!!gp.buttons[0]?.pressed;if(gp.buttons[1]?.pressed&&!previousButtons[1])stop();if(!pressed)inhibit=false;gameHolding=pressed&&!inhibit;
   if(gameHolding){let axis=gp.axes[0]||0;bias=Math.abs(axis)<.15?0:Math.round(axis*100)}previousButtons=gp.buttons.map(b=>b.pressed);
  }else{if(gameHolding)stop();gameHolding=false;previousButtons=[]}
- const driving=connected&&!document.hidden&&document.hasFocus()&&(holding||gameHolding);
+ const driving=connected&&!calibrating&&!document.hidden&&document.hasFocus()&&(holding||gameHolding);
  if(driving&&!driveBusy&&now-lastDrive>=120){driveBusy=true;lastDrive=now;const current=epoch;const sign=$('flip').checked?-1:1;
   // A single outstanding request prevents queued motion after release.
   send('drive '+$('strength').value+' '+$('freq').value+' '+bias*sign,true).catch(e=>{log(e.message);if(current===epoch)stop()}).finally(()=>{driveBusy=false});
@@ -104,5 +115,52 @@ function frame(now){
  requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
+function renderCalibration(){
+ $('calRows').replaceChildren();const points=calibrationPoints[$('calBeacon').value]||[];
+ for(const [index,p] of points.entries()){
+  const row=document.createElement('tr');for(const value of [p.distance.toFixed(2)+' m',p.rssi.toFixed(1)+' dBm',p.spread.toFixed(1)+' dB',String(p.count)]){const cell=document.createElement('td');cell.textContent=value;row.append(cell)}
+  const cell=document.createElement('td'),button=document.createElement('button');button.textContent='Remove';button.onclick=()=>{if(calibrating)return;points.splice(index,1);renderCalibration()};cell.append(button);row.append(cell);$('calRows').append(row);
+ }
+}
+function setCalibrationBusy(value){
+ calibrating=value;
+ for(const id of ['calCapture','calApply','calClear','calBeacon','calDistance','width','height','addBeacon','savePool','connect'])$(id).disabled=value;
+ for(const input of document.querySelectorAll('#anchors input, #anchors button'))input.disabled=value;
+}
+$('calBeacon').onchange=renderCalibration;
+$('calClear').onclick=()=>{if(calibrating)return;delete calibrationPoints[$('calBeacon').value];renderCalibration()};
+$('calCapture').onclick=async()=>{
+ if(calibrating)return;
+ if(!connected||!endpoint){$('calStatus').textContent='Connect to the fish first.';return}
+ if(layoutDirty){$('calStatus').textContent='Save pool changes before calibrating.';return}
+ const id=Number($('calBeacon').value),distance=Number($('calDistance').value);
+ if(!Number.isFinite(distance)||distance<.15||distance>100){$('calStatus').textContent='Enter a distance between 0.15 and 100 metres.';return}
+ if((calibrationPoints[id]||[]).length>=30){$('calStatus').textContent='Remove a capture before adding more (maximum 30).';return}
+ setCalibrationBusy(true);
+ try{
+  const stopped=stop(),token=calibrationToken;if(!await stopped)throw Error('Could not confirm the fish stopped');
+  if(!await safe('ble'))throw Error('Could not enter BLE mode');
+  if(token!==calibrationToken)throw Error('Capture cancelled');
+  $('calStatus').textContent='Hold the fish still. Settling and collecting readings…';
+  const result=await api('calibration/capture',{...endpoint,id});
+  if(token!==calibrationToken)throw Error('Capture cancelled; readings discarded');
+  (calibrationPoints[id]??=[]).push({...result,distance});renderCalibration();
+  $('calStatus').textContent='Captured beacon '+id+' at '+distance+' m. Move to another measured distance, or fit and save.';
+ }catch(e){$('calStatus').textContent=e.message}finally{setCalibrationBusy(false);inhibit=true;holding=false;gameHolding=false}
+};
+$('calApply').onclick=async()=>{
+ if(calibrating)return;
+ if(layoutDirty){$('calStatus').textContent='Save pool changes first.';return}
+ const id=Number($('calBeacon').value),anchor=layout.beacons.find(a=>a.id===id);
+ if(!anchor)return;
+ setCalibrationBusy(true);
+ try{
+  if(endpoint&&!await stop())throw Error('Could not confirm the fish stopped');
+  const fit=await api('calibration/fit',{points:calibrationPoints[id]||[]});
+  const updated=JSON.parse(JSON.stringify(layout));Object.assign(updated.beacons.find(a=>a.id===id),{rssi1m:fit.rssi1m,exponent:fit.exponent});
+  layout=await api('layout',updated);layoutDirty=false;estimate=null;renderRows();draw();
+  $('calStatus').textContent='Saved beacon '+id+': RSSI at 1 m '+fit.rssi1m.toFixed(1)+' dBm, exponent '+fit.exponent.toFixed(2)+', fit residual '+fit.residual.toFixed(1)+' dB. Validate at another distance.';
+ }catch(e){$('calStatus').textContent=e.message}finally{setCalibrationBusy(false)}
+};
 fetch('/api/layout').then(r=>r.json()).then(data=>{layout=data;$('width').value=data.width;$('height').value=data.height;renderRows();draw()}).catch(e=>log(e.message));
 </script></body></html>
