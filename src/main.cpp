@@ -220,10 +220,14 @@ static bool deckMode(State s) { return s == ST_DECK || s == ST_MANUALCAM; }
 static bool camMode(State s) { return s == ST_TRACK || s == ST_TAG || s == ST_MANUALCAM; }
 static uint32_t lastDrive = 0;
 static bool deckDriving = false;
+static bool deckPermit = false;
 static void stopDeck() { Motor::flapStop(); deckDriving = false; }
 static void deckWatchdog() {
   if (deckMode(state) && deckDriving &&
-      (millis() - lastDrive >= 750 || WiFi.status() != WL_CONNECTED)) stopDeck();
+      (millis() - lastDrive >= 750 || WiFi.status() != WL_CONNECTED)) {
+    stopDeck();
+    deckPermit = false; // delayed packets cannot restart after the watchdog trips
+  }
 }
 
 // Camera task / web page -> main loop (kind 1: yellow tracker's target flap rate in Hz, 0 = stop;
@@ -284,7 +288,7 @@ static void leaveCam(State s) {
 static bool setState(State s) {
   if (s == state) return true;
   if (state == ST_FLAP) Motor::flapStop();
-  if (deckMode(state)) stopDeck();
+  if (deckMode(state)) { stopDeck(); deckPermit = false; }
   if (camMode(state)) leaveCam(state);
   if (s == ST_FLAP) Motor::flapStart(cfg.tune);
   if (camMode(s) && !enterCam(s)) { state = ST_STANDBY; return false; }
@@ -322,7 +326,10 @@ static String statusLine() {
            WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "-");
   String s(b);
   s += String(" control=") + (state == ST_TRACK ? "yellow" : state == ST_TAG ? "tag" : state == ST_MANUALCAM ? "manualcam" : state == ST_DECK ? "deck" : "udp");
-  if (deckMode(state)) s += String(" driving=") + (deckDriving ? "1" : "0");
+  if (deckMode(state)) {
+    s += String(" driving=") + (deckDriving ? "1" : "0");
+    s += String(" armed=") + (deckPermit ? "1" : "0");
+  }
   s += " heap=" + String(ESP.getFreeHeap() / 1024) + "k/" + String(ESP.getMaxAllocHeap() / 1024) + "k psram=" +
        String(ESP.getFreePsram() / 1024) + "k";
   if (state == ST_TRACK) {
@@ -364,6 +371,7 @@ static String handle(String s) {
     if (!setState(cmd == "manualcam" ? ST_MANUALCAM : ST_DECK))
       return "err camera/PSRAM init failed";
     stopDeck();
+    deckPermit = true;
     return String("ok ") + cmd;
   }
   if (cmd == "drive") {
@@ -375,6 +383,7 @@ static String handle(String s) {
       return "err usage: drive <-100..100> <0..100>";
     }
     if (!strength) { stopDeck(); return "ok drive stopped"; }
+    if (!deckPermit) return "err controller disarmed; select mode again";
     Tune t = cfg.tune;
     t.bias = bias; t.strength = strength; tuneSanitize(t);
     lastDrive = millis();
