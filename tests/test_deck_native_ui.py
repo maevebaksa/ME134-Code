@@ -83,6 +83,16 @@ class NativeUITests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'cancelled'): pending[0][0]()
         pending[0][1](None,'Capture cancelled')
 
+    def test_marker_survives_timeout_and_error_clears_on_recovery(self):
+        w=self.w; w.mode='ble';w.position={'valid':True,'x':.5,'y':.3,'relative':True}
+        w.telemetry.received=0;w.connected=False;w.tick()
+        self.assertTrue(w.position['held']);self.assertEqual(w.position['x'],.5)
+        self.assertEqual(w.last_map_position['x'],.5)
+        self.assertIn('X 0.50',w.position_label.text())
+        w.on_robot('mode:ble','','timed out');self.assertEqual(w.notice.text(),'timed out')
+        w.on_robot('status','state=beacon control=ble','')
+        self.assertEqual(w.notice.text(),'')
+
     def test_mode_buttons_have_one_selection_even_when_switch_is_rejected(self):
         w=self.w; w.mode='ble';w.show_mode();w.connected=False
         w.mode_buttons['reverse_ble'].click()
@@ -174,7 +184,7 @@ class NativeUITests(unittest.TestCase):
             w.poll_reverse()
         w.reverse_at=__import__('time').monotonic(); w.tick()
         self.assertEqual(w.visibility.text(),'1 / 5 hear fish')
-        self.assertIn('Need 3 fresh beacons',w.position_label.text())
+        self.assertIn('Collecting samples',w.position_label.text())
         self.assertNotIn('drive', ' '.join(w.link.calls))
         w.set_mode('ble'); self.assertFalse(w.reverse_telemetry.readings)
 
@@ -234,7 +244,7 @@ class NativeUITests(unittest.TestCase):
         w=self.w
         w.on_robot('status','state=ble control=ble beacons=1:-60:0','')
         w.tick()
-        self.assertIn('Need 3 fresh beacons',w.position_label.text())
+        self.assertIn('Collecting samples',w.position_label.text())
         self.assertEqual(w.drive_position_label.text(),w.position_label.text())
         self.assertTrue(w.drive_position_label.isVisible())
         w.position={'valid':True,'x':.75,'y':.25}; w.tick()

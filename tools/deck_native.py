@@ -360,8 +360,10 @@ class PoolMap(QWidget):
             p.setPen(QColor('#001d32' if live else '#ffffff'))
             p.drawText(QRectF(x-15, y-15, 30, 30), Qt.AlignCenter, str(anchor['id']))
         estimate = self.app.position
+        if not estimate or not estimate.get('valid'):
+            estimate=dict(self.app.last_map_position,held=True) if self.app.last_map_position else None
         if estimate and estimate.get('valid') and not self.calibration_points:
-            p.setPen(Qt.NoPen); p.setBrush(QColor('#59dbc4'))
+            p.setPen(Qt.NoPen); p.setBrush(QColor('#e6c46a' if estimate.get('held') else '#59dbc4'))
             p.drawEllipse(QPointF(ox+estimate['x']*scale, oy+estimate['y']*scale), 9, 9)
         for i,point in enumerate(self.calibration_points):
             x,y = ox+point['x']*scale, oy+point['y']*scale
@@ -460,7 +462,7 @@ class Flapper(QWidget):
         self.intent = DriveIntent(); self.connected = False; self.mode = 'manual'
         self.touch = (0., 0., False); self.swim_held = False; self.previous = set()
         self.page = 0; self.beacon_page = 0; self.video_busy = False; self.active = True
-        self.last_radio_request=0
+        self.last_radio_request=0; self.link_error=''; self.last_map_position=None
         self.updating = False; self.calibrating = False; self.last_move = 0; self.last_frame = 0
         self.camera_retry_at = 0; self.camera_failures = 0; self.camera_generation = 0
         self.last_boot_id = None
@@ -684,9 +686,11 @@ class Flapper(QWidget):
             if kind.startswith('mode:'): self.mode = self.telemetry.fields.get('control','manual'); self.show_mode()
             if kind == 'drive' or (kind in ('status','connect') and time.monotonic()-self.telemetry.received>=2.5):
                 self.connected = False; self.intent.reset()
-            if kind != 'status': self.message(error)
+            if kind != 'status': self.link_error=error; self.message(error)
             return
         if kind in ('status', 'connect'):
+            if self.link_error and self.notice.text()==self.link_error: self.message('')
+            self.link_error=''
             self.connected = True; self.telemetry.update(reply)
             for mode,b in self.steering_modes.items(): b.setChecked(mode==self.telemetry.fields.get('mode','time'))
             new_mode=self.telemetry.fields.get('control', 'manual')
@@ -771,7 +775,8 @@ class Flapper(QWidget):
             self.reverse_busy=False
             if generation!=self.reverse_generation or self.mode!='reverse_ble' or self.calibrating: return
             if error:
-                self.position={'valid':False,'reason':error}; return
+                self.position=self.tracker.update(reverse_layout(self.layout_data),{})
+                return
             readings,self.reverse_errors=result
             if self.reverse_token and self.reverse_target in readings and self.active and self.connected and not self.updating and time.monotonic()-self.telemetry.received<2.5:
                 token,target=self.reverse_token,self.reverse_target
@@ -783,18 +788,19 @@ class Flapper(QWidget):
             layout=reverse_layout(self.layout_data)
             self.position=self.tracker.update(layout,readings)
             if len(layout['beacons'])<3: self.position={'valid':False,'reason':'Calibrate Reverse BLE · need 3 calibrated beacons'}
-            if self.reverse_errors and not readings:
+            if self.reverse_errors and not readings and not self.position.get('valid'):
                 identity=next(iter(self.reverse_errors)); self.position={'valid':False,'reason':f'Beacon {identity}: {self.reverse_errors[identity]}'}
         self.task(lambda:reverse_readings(addresses,fish_mac),done)
 
     def tick(self):
         now = time.monotonic()
         online = self.connected and now-self.telemetry.received < 2.5
-        if not online or self.mode not in ('ble','reverse_ble'): self.position = None
-        if online and self.mode=='reverse_ble' and not self.reverse_busy and not self.calibrating and now-self.reverse_at>=(.4 if self.reverse_target else 1):
+        if self.mode not in ('ble','reverse_ble'): self.position = None
+        elif self.position and self.position.get('valid') and (not online or now-self.position.get('observed_at',now)>2.5):
+            self.position=dict(self.position,held=True)
+        if self.link.endpoint and self.mode=='reverse_ble' and not self.reverse_busy and not self.calibrating and now-self.reverse_at>=(.4 if self.reverse_target else 1):
             self.poll_reverse()
-        if self.mode=='reverse_ble' and self.position and self.position.get('valid') and now-self.reverse_telemetry.received>=2.5: self.position=None
-        self.connection.setText('Online' if online else 'Offline')
+        self.connection.setText('Online' if online else 'Reconnecting…' if self.link.endpoint else 'Offline')
         self.state_label.setText(self.telemetry.motion() if online else 'Motion —')
         x, y, buttons, attached = self.gamepad.sample() if self.gamepad else (0.,0.,set(),False)
         presses = buttons-self.previous; self.previous = buttons
@@ -826,8 +832,9 @@ class Flapper(QWidget):
         command = self.intent.sample(x,y,gp_swim or self.swim_held,allowed,self.strength.value(),self.frequency.value()/10,self.power_mode)
         if command and (command == 'standby' or now-self.last_move > .12):
             self.link.movement(command); self.last_move = now
+        if self.position and self.position.get('valid'): self.last_map_position=dict(self.position)
         self.render_beacons(); self.pool_map.update(); self.drive_map.update()
-        if self.position and self.position.get('valid') and online and self.mode in ('ble','reverse_ble'):
+        if self.position and self.position.get('valid') and self.mode in ('ble','reverse_ble'):
             position_text=f"{'Relative RSSI' if self.position.get('relative') else 'RSSI estimate'} · X {self.position['x']:.2f} · Y {self.position['y']:.2f} m"
         elif not online: position_text='Position unavailable · Fish offline'
         elif self.mode not in ('ble','reverse_ble'): position_text='Position unavailable · Scan off'

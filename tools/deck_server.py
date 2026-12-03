@@ -61,7 +61,7 @@ def estimate_relative_position(layout, readings, quality=None):
     anchors=[]
     for a in layout['beacons']:
         r=readings.get(a['id'])
-        if r is not None and r[1]<1500:
+        if r is not None and r[1]<5000:
             anchors.append((a['x'],a['y'],a.get('z',0)-layout.get('fish_z',0),r[0],
                             (quality or {}).get(a['id'],1)/(1+r[1]/500)))
     if len(anchors)<3: return {'valid':False,'reason':'Need 3 fresh beacons'}
@@ -97,7 +97,7 @@ def estimate_position(layout, readings, quality=None):
     anchors = []
     for a in layout["beacons"]:
         r = readings.get(a["id"])
-        if r is None or r[1] >= 3000:
+        if r is None or r[1] >= 5000:
             continue
         distance = 10 ** ((a["rssi1m"] - r[0]) / (10 * a["exponent"]))
         weight = (quality or {}).get(a["id"], 1) / (1 + r[1]/500)
@@ -144,45 +144,46 @@ def estimate_position(layout, readings, quality=None):
     return {"valid": True, "x": x, "y": y, "residual": residual, "anchors": len(anchors)}
 
 
+def average_rssi(values):
+    """Two-second mean with isolated RSSI spikes limited around the median."""
+    median=statistics.median(values)
+    return statistics.mean(max(median-6,min(median+6,v)) for v in values)
+
+
 class PositionTracker:
-    """Per-robot recent sample quality and time-based XY smoothing; no dead reckoning."""
+    """Average asynchronous beacon samples; retain the last display-only position."""
     def __init__(self):
-        self.history = {}
-        self.position = None
-        self.at = 0
+        self.history={}; self.position=None; self.at=0; self.last_result=None
 
     def update(self, layout, readings, now=None):
-        now = time.monotonic() if now is None else now
-        filtered, quality = {}, {}
-        for identity, (rssi, age) in readings.items():
-            if age >= 1500: continue
-            samples = self.history.setdefault(identity, deque(maxlen=8))
-            while samples and now-samples[0][0] > 5: samples.popleft()
-            observed = now-age/1000
-            # Repeated polling of an old packet must not increase confidence.
-            if not samples or observed > samples[-1][0]+.05:
-                samples.append((observed, rssi))
-            if len(samples) < 3: continue
-            values = [s[1] for s in samples]
-            spread = statistics.pstdev(values)
-            quality[identity] = min(1, len(values)/5)/(1+(spread/3)**2)
-            filtered[identity] = (statistics.median(values[-3:]), age)
-        result = estimate_position(layout, filtered, quality)
-        if len(filtered) < 3:
-            fresh = sum(a['id'] in readings and readings[a['id']][1] < 1500 for a in layout['beacons'])
-            result['reason'] = (f'Collecting samples · {len(filtered)} ready' if fresh >= 3
-                                else f'Need 3 fresh beacons · {fresh} available')
-        if not result["valid"]:
-            self.position = None
+        now=time.monotonic() if now is None else now
+        for identity,(rssi,age) in readings.items():
+            if age>=5000: continue
+            samples=self.history.setdefault(identity,deque(maxlen=32))
+            observed=now-age/1000
+            if not samples or observed>samples[-1][0]+.05: samples.append((observed,rssi))
+        filtered,quality={},{}
+        for identity,samples in self.history.items():
+            while samples and now-samples[0][0]>=5: samples.popleft()
+            if len(samples)<3: continue
+            # Anchor windows need not coincide. Hold its mean across brief gaps.
+            values=[v for at,v in samples if samples[-1][0]-at<=2]
+            age=max(0,(now-samples[-1][0])*1000)
+            quality[identity]=min(1,len(values)/5)/(1+(statistics.pstdev(values)/3)**2)
+            filtered[identity]=(average_rssi(values),age)
+        result=estimate_position(layout,filtered,quality)
+        if not result['valid']:
+            if self.last_result:
+                return dict(self.last_result,held=True,age=max(0,now-self.at))
+            if len(filtered)<3: result['reason']=f'Collecting samples · {len(filtered)}/3 beacons ready'
             return result
-        if self.position is not None and 0 < now-self.at < 3:
-            # Short smoothing, not a claimed physical speed/accuracy bound.
-            alpha = 1-math.exp(-(now-self.at)/.3)
-            result["x"] = self.position[0]+alpha*(result["x"]-self.position[0])
-            result["y"] = self.position[1]+alpha*(result["y"]-self.position[1])
-        self.position = result["x"], result["y"]
-        self.at = now
-        result["filtered"] = True
+        if self.position is not None and 0<now-self.at<5:
+            alpha=1-math.exp(-(now-self.at)/.7)
+            result['x']=self.position[0]+alpha*(result['x']-self.position[0])
+            result['y']=self.position[1]+alpha*(result['y']-self.position[1])
+        newest=max(self.history[i][-1][0] for i in filtered)
+        result.update(filtered=True,held=not bool(readings),observed_at=newest,age=max(0,now-newest))
+        self.position=result['x'],result['y']; self.at=now; self.last_result=dict(result)
         return result
 
 

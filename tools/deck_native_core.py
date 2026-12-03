@@ -7,7 +7,7 @@ import time
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from deck_server import exchange, parse_readings, validate_layout, robot_address
+from deck_server import exchange, parse_readings, validate_layout, robot_address, average_rssi
 
 
 BEACON_POWER_LEVELS = (-12,-9,-6,-3,0,3,6,9)
@@ -64,6 +64,7 @@ class Telemetry:
         self.fields = {}
         self.readings = {}
         self.display_readings = {}
+        self.signal_history = {}
         self.received = 0
 
     def update(self, reply, now=None):
@@ -72,10 +73,14 @@ class Telemetry:
         self.fields = dict(part.split('=', 1) for part in reply.split() if '=' in part)
         self.readings = parse_readings(reply)
         if self.fields.get('control')!='ble' or (previous_boot and self.fields.get('boot_id')!=previous_boot):
-            self.display_readings.clear()
+            self.display_readings.clear(); self.signal_history.clear()
         if self.fields.get('control')=='ble':
             for identity,(rssi,age) in self.readings.items():
-                self.display_readings[identity]=(rssi,self.received-age/1000)
+                observed=self.received-age/1000
+                samples=self.signal_history.setdefault(identity,deque(maxlen=32))
+                while samples and observed-samples[0][0]>2: samples.popleft()
+                if not samples or observed>samples[-1][0]+.05: samples.append((observed,rssi))
+                self.display_readings[identity]=(average_rssi([v for _,v in samples]),observed)
         self.display_readings={i:r for i,r in self.display_readings.items() if self.received-r[1]<10}
 
     def beacon_display(self,identity,now=None):
@@ -209,7 +214,7 @@ class RobotLink:
                     command=command()
                     if command is None: continue
                 # Camera teardown/init can exceed a second; manual drive packets stay short.
-                timeout=5 if kind.startswith('mode:') or kind in ('stop','update-stop') else .75 if kind in ('status','connect') else .25
+                timeout=5 if kind.startswith('mode:') or kind in ('stop','update-stop') else 1.2 if kind in ('status','connect') else .25
                 for attempt in range(2 if kind.startswith('mode:') else 1):
                     with self.condition:
                         if epoch != self.epoch or self.closed: break

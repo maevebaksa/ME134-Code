@@ -41,7 +41,7 @@ class PoolTests(unittest.TestCase):
                 self.assertTrue(result['valid']); self.assertTrue(result['relative'])
                 self.assertAlmostEqual(result['x'],.7,places=2); self.assertAlmostEqual(result['y'],.4,places=2)
         self.assertFalse(estimate_position(layout,{1:(-60,0),2:(-61,0)})['valid'])
-        self.assertFalse(estimate_position(layout,{i:(-60,2000) for i in range(1,6)})['valid'])
+        self.assertFalse(estimate_position(layout,{i:(-60,5000) for i in range(1,6)})['valid'])
         for a in layout['beacons']: a['y']=0
         self.assertFalse(estimate_position(layout,{i:(-60,0) for i in range(1,6)})['valid'])
 
@@ -164,11 +164,23 @@ class PoolTests(unittest.TestCase):
         bad = readings(); bad[1] = (-20, 0)
         impulse = tracker.update(DEFAULT_LAYOUT, bad, 3)
         self.assertTrue(impulse["valid"])
-        self.assertAlmostEqual(impulse["x"], stable["x"])
+        self.assertLess(abs(impulse["x"]-stable["x"]),.05)
         missing = tracker.update(DEFAULT_LAYOUT, {}, 4)
-        self.assertFalse(missing['valid'])
-        self.assertIn('0 available', missing['reason'])
-        self.assertFalse(tracker.update(DEFAULT_LAYOUT, readings(), 10)["valid"])
+        self.assertTrue(missing['valid']); self.assertTrue(missing['held'])
+        old=tracker.update(DEFAULT_LAYOUT,{},10)
+        self.assertTrue(old['valid']); self.assertTrue(old['held'])
+        self.assertEqual(old['x'],missing['x'])
+
+    def test_asynchronous_beacons_are_averaged_and_retained(self):
+        tracker=PositionTracker()
+        for now,identity in enumerate([1,2,3]*3):
+            a=DEFAULT_LAYOUT['beacons'][identity-1]
+            rssi=-59-20*math.log10(math.hypot(.7-a['x'],.4-a['y']))
+            # Three recent unique samples per beacon, reported at different times.
+            for delta in (.2,.1,0):
+                result=tracker.update(DEFAULT_LAYOUT,{identity:(rssi,delta*1000)},now*.4)
+        self.assertTrue(result['valid']); self.assertAlmostEqual(result['x'],.7,places=2)
+        self.assertTrue(tracker.update(DEFAULT_LAYOUT,{},10)['held'])
 
     def test_repeated_packet_does_not_warm_up(self):
         tracker = PositionTracker()
@@ -200,7 +212,7 @@ class PoolTests(unittest.TestCase):
         layout = copy.deepcopy(DEFAULT_LAYOUT)
         layout["beacons"][2].update(x=1, y=0)
         self.assertFalse(estimate_position(layout, {i: (-59, 100) for i in (1, 2, 3)})["valid"])
-        self.assertFalse(estimate_position(DEFAULT_LAYOUT, {i: (-59, 3000) for i in (1, 2, 3)})["valid"])
+        self.assertFalse(estimate_position(DEFAULT_LAYOUT, {i: (-59, 5000) for i in (1, 2, 3)})["valid"])
 
     def test_invalid_layouts(self):
         for field, value in (("width", float("nan")), ("height", 0), ("width", -2)):
