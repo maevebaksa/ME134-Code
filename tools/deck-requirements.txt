@@ -1,2 +1,7 @@
-PySide6-Essentials==6.8.3
-pygame==2.6.1
+# Qt 6.8 excludes Python 3.14; keep older Python/SteamOS installs compatible.
+PySide6-Essentials==6.8.3; python_version < "3.14"
+PySide6-Essentials==6.10.2; python_version == "3.14"
+PySide6-Essentials==6.12.0; python_version >= "3.15"
+# Community Edition supplies the same pygame imports, with modern Python wheels.
+pygame-ce==2.5.6; python_version < "3.15"
+pygame-ce==2.5.8; python_version >= "3.15"

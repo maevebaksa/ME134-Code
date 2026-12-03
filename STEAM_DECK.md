@@ -134,8 +134,12 @@ bash tools/install_deck.sh
 ```
 
 The public repository needs no GitHub login. The installer downloads pinned Qt
-and SDL packages into `~/.local/share/flapper/venv`. It needs Python 3.9 or newer,
+and SDL packages into `~/.local/share/flapper/venv`. It supports Python 3.9–3.15,
 venv/pip, git and internet access; it does not change SteamOS or require root.
+
+The installer updates pip and selects Qt/pygame-ce wheels for the Python version.
+If an older installer reports “No matching distribution for PySide6-Essentials”,
+pull main and rerun the installer; no environment deletion is needed.
 
 Keep the existing **Flapper** Steam entry: the launcher path has not changed.
 For a first install, desktop Steam → Games → Add a Non-Steam Game → Flapper.

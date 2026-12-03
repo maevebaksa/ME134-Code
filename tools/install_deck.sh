@@ -23,7 +23,19 @@ with tempfile.TemporaryDirectory() as directory:
 PY
   fi
 fi
-"$runtime/bin/python" -m pip install --disable-pip-version-check -r deck-requirements.txt
+"$runtime/bin/python" - <<'PY'
+import platform
+import sys
+if not (3, 9) <= sys.version_info[:2] < (3, 16):
+    raise SystemExit('Flapper supports Python 3.9–3.15. Run python3 --version and share the result.')
+print(f'Installing for Python {platform.python_version()} / {platform.machine()}')
+PY
+"$runtime/bin/python" -m pip install --disable-pip-version-check --upgrade pip
+# pygame and pygame-ce share imports; remove the old distribution before migration.
+if "$runtime/bin/python" -m pip show pygame >/dev/null 2>&1; then
+  "$runtime/bin/python" -m pip uninstall --yes pygame pygame-ce
+fi
+"$runtime/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: -r deck-requirements.txt
 if [ "${1:-}" = '--runtime-only' ]; then exit 0; fi
 python3 - <<'PY'
 from pathlib import Path
