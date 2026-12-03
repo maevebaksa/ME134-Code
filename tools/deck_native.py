@@ -33,7 +33,8 @@ STYLE = '''
 * {font-family: "Segoe UI", "Noto Sans", sans-serif; font-size: 18px; color: #e0e3e8;}
 QWidget {background: #0f1418;}
 QFrame#card {background: #192127; border-radius: 28px;}
-QFrame#card QLabel, QFrame#card QWidget#transparent {background: transparent;}
+QFrame#card QLabel, QFrame#card QCheckBox, QFrame#card QWidget#transparent {background: transparent;}
+QScrollArea#panelScroll, QWidget#panelViewport, QWidget#panelBody {background: #192127; border: none;}
 QLabel#title {font-size: 32px; font-weight: 650;}
 QLabel#heading {font-size: 24px; font-weight: 600;}
 QLabel#muted {color: #a6b4c0; font-size: 16px;}
@@ -144,8 +145,9 @@ class InlinePanel(QFrame):
         self.container.addLayout(middle); self.container.addStretch()
         shell.addLayout(row(label(title,'heading'),button('Close',self.reject)))
         self.scroll=QScrollArea(); self.scroll.setWidgetResizable(True); self.scroll.setFrameShape(QFrame.NoFrame)
+        self.scroll.setObjectName('panelScroll'); self.scroll.viewport().setObjectName('panelViewport')
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        body=QWidget(); body.setObjectName('transparent')
+        body=QWidget(); body.setObjectName('panelBody')
         self.content=QVBoxLayout(body); self.content.setContentsMargins(0,0,0,0); self.content.setSpacing(12)
         self.scroll.setWidget(body); shell.addWidget(self.scroll)
         self.result = 0; self.previous = None; self.closed = False
@@ -577,6 +579,7 @@ class Flapper(QWidget):
         self.update_button = button('Update app', self.update_app)
         box.addLayout(row(button('Check for updates',self.updates_dialog),self.update_button))
         box.addWidget(button('Update fish firmware',lambda:self.firmware_update()))
+        box.addWidget(button('Update beacons',self.beacon_updates_dialog))
         box.addWidget(button('Exit', self.close)); body.addWidget(right, 1); self.pages.addWidget(page)
 
     def fill_targets(self):
@@ -971,8 +974,88 @@ class Flapper(QWidget):
             status.setText(f'Current power {actual:+d} dBm')
             power.setEnabled(True); apply_power.setEnabled(True)
         if ip: self.task(lambda:beacon_status(identity,address),loaded)
-        box.addWidget(button('Update firmware',lambda:self.firmware_update(identity)))
         d.open()
+
+    def beacon_updates_dialog(self):
+        if self.updating: self.message('An update is already running'); return
+        d,box=self.dialog('Update beacons')
+        rows={}; running=[False]; finding=[False]; stop_after=[False]
+        for anchor in self.layout_data['beacons']:
+            identity=anchor['id']; choice=QCheckBox(f'Beacon {identity}'); choice.setObjectName(f'updateBeacon{identity}')
+            result=label('','muted'); result.setWordWrap(True)
+            rows[identity]=(choice,result); box.addLayout(row(choice,result))
+        status=label('','notice'); status.setWordWrap(True); box.addWidget(status)
+        update=button('Update selected',role='primary'); stop=button('Stop after current'); stop.setEnabled(False)
+        def selection():
+            count=sum(choice.isChecked() and choice.isEnabled() for choice,_ in rows.values())
+            update.setText(f'Update selected ({count})' if count else 'Update selected')
+            update.setEnabled(bool(count) and not running[0] and not finding[0])
+        def refresh():
+            for identity,(choice,result) in rows.items():
+                address=self.beacon_addresses.get(str(identity),{})
+                choice.setEnabled(bool(address.get('ip')))
+                if not address.get('ip'): choice.setChecked(False)
+                result.setText(address.get('ip') or 'Not found')
+            selection()
+        def select_all():
+            for choice,_ in rows.values():
+                if choice.isEnabled(): choice.setChecked(True)
+        def find():
+            finding[0]=True; find_button.setEnabled(False); selection(); status.setText('Finding beacons…')
+            def done(items,error):
+                finding[0]=False
+                if d.closed: return
+                find_button.setEnabled(True)
+                if error: status.setText(error); selection(); return
+                for item in items:
+                    fields=dict(p.split('=',1) for p in item['status'].split() if '=' in p)
+                    if fields.get('device')=='beacon' and fields.get('id') in {str(i) for i in rows}:
+                        self.beacon_addresses[fields['id']]={'ip':item['ip'],'mac':fields.get('mac','')}
+                self.save(); refresh(); status.setText(f'{len(items)} found')
+            self.task(lambda:discover(4211),done)
+        all_button=button('Select all',select_all); find_button=button('Find beacons',find)
+        box.addLayout(row(all_button,find_button)); box.addLayout(row(update,stop))
+        for choice,_ in rows.values(): choice.toggled.connect(selection)
+        def start():
+            if self.updating: self.message('An update is already running'); return
+            selected=[(identity,dict(self.beacon_addresses[str(identity)])) for identity,(choice,_) in rows.items()
+                      if choice.isChecked() and choice.isEnabled()]
+            if not selected: return
+            running[0]=True; stop_after[0]=False; self.updating=True; self.intent.reset(); self.swim_held=False
+            for choice,_ in rows.values(): choice.setEnabled(False)
+            for control in (update,all_button,find_button): control.setEnabled(False)
+            stop.setEnabled(True); completed=[]; failed=[]; index=[0]
+            def progress(text):
+                if not d.closed: status.setText(text)
+            self.events.progress.connect(progress)
+            def finish():
+                self.events.progress.disconnect(progress); self.updating=False; running[0]=False
+                remaining=len(selected)-index[0]
+                text=f'{len(completed)} updated'
+                if failed: text+=' · Failed: '+', '.join(map(str,failed))
+                if remaining: text+=f' · {remaining} skipped'
+                self.message(text)
+                if d.closed: return
+                status.setText(text); stop.setEnabled(False); all_button.setEnabled(True); find_button.setEnabled(True)
+                for identity,(choice,_) in rows.items(): choice.setEnabled(bool(self.beacon_addresses.get(str(identity),{}).get('ip')))
+                selection()
+            def next_beacon():
+                if index[0]>=len(selected) or stop_after[0] or self.closing.is_set(): finish(); return
+                identity,address=selected[index[0]]; index[0]+=1
+                prefix=f'Beacon {identity} ({index[0]}/{len(selected)}) · '
+                if not d.closed: rows[identity][1].setText('Updating…')
+                def done(result,error):
+                    success=not error and result=='Firmware updated'
+                    (completed if success else failed).append(identity)
+                    if not d.closed: rows[identity][1].setText('Updated' if success else error or result or 'Not verified')
+                    next_beacon()
+                self.task(lambda:install_firmware(address['ip'],4211,identity,address.get('mac',''),
+                          lambda text:self.events.progress.emit(prefix+text),self.closing),done)
+            next_beacon()
+        def stop_queue():
+            stop_after[0]=True; stop.setEnabled(False); status.setText('Finishing current beacon…')
+        update.clicked.connect(start); stop.clicked.connect(stop_queue)
+        refresh(); d.open()
 
     def firmware_update(self,identity=None):
         if self.updating: self.message('An update is already running'); return

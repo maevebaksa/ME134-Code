@@ -217,6 +217,12 @@ one download. Progress shows downloading, cached firmware, uploading and restart
 If a matching release is still building or cannot be downloaded, the updater
 explicitly falls back to the existing local PlatformIO build.
 
+Use **Settings → Update beacons**, directly below **Update fish firmware**.
+Select one or more beacons (or Select all); Find beacons refreshes saved addresses.
+Updates run one at a time, show individual results, and reuse cached firmware.
+Stop after current skips queued devices without interrupting the active update.
+Firmware update buttons are no longer in individual beacon settings.
+
 GitHub Actions builds credential-free fish, WROOM-32E and XIAO C6 application
 images on firmware changes to main. These are OTA images, not factory-flash bundles.
 The existing OTA service saves the working Wi-Fi network before replacing the
