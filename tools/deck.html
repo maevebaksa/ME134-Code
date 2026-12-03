@@ -22,7 +22,7 @@
 <div class="destination"><div class="row"><label>Destination<select id="target"></select></label><label>Arrival · dBm<input id="arrival" type="number" min="-100" max="-20" value="-45"></label></div><div class="row"><button class="go" id="home">Swim to beacon</button><button id="cancel">Cancel</button><button id="scan" class="small-button">Scan beacons</button></div></div><p class="hint">Experimental homing. No heading measurement or collision avoidance.</p></section></div></div>
 <div class="panel" id="panelPool" role="tabpanel" aria-labelledby="navPool" hidden>
 <div class="panel-title"><div><p class="eyebrow">Your swimming space</p><h2>Pool & beacons</h2></div><span class="chip">Saved on this Deck</span></div>
-<section class="card"><div class="row"><label>Pool width · m<input id="width" type="number" min=".1" step=".1"></label><label>Pool height · m<input id="height" type="number" min=".1" step=".1"></label><button id="savePool" class="primary">Save pool & positions</button><button id="addBeacon">Add beacon</button></div><p class="hint">Use metres. (0, 0) is the top-left corner; X goes right and Y goes down. Use at least three beacons in a triangle for X/Y estimates.</p><div class="table-wrap"><table><thead><tr><th>Beacon ID</th><th>X · m</th><th>Y · m</th><th>RSSI at 1 m</th><th>Path exponent</th><th>Actions</th></tr></thead><tbody id="anchors"></tbody></table></div><details><summary>Beacon network setup</summary><button id="findBeacons">Find beacon Wi-Fi pages</button><div id="beaconLinks"></div><p class="hint">Give each physical board a unique ID on its setup page.</p></details></section>
+<section class="card"><div class="row"><label>Pool width · m<input id="width" type="number" min=".1" step=".1"></label><label>Pool height · m<input id="height" type="number" min=".1" step=".1"></label><button id="savePool" class="primary">Save pool & positions</button><button id="addBeacon">Add beacon</button></div><p class="hint">Use metres. (0, 0) is the top-left corner; X goes right and Y goes down. Use at least three beacons in a triangle for X/Y estimates.</p><div class="table-wrap"><table><thead><tr><th>Beacon ID</th><th>X · m</th><th>Y · m</th><th>RSSI at 1 m</th><th>Path exponent</th><th>Actions</th></tr></thead><tbody id="anchors"></tbody></table></div><details open><summary>Find & identify physical beacons</summary><button id="findBeacons" class="tonal">Find beacons on Wi-Fi</button><div id="beaconLinks"></div><p class="hint">Find beacons, then select Blink to identify. Match the flashing board to its ID and label it. Each board needs a controllable user LED; its power light may stay on. Sleep uses deep sleep, waking every 10 seconds to check for commands. Wake retries for up to 45 seconds. Discover boards while awake first; this Deck remembers them. Sleeping beacons cannot contribute to positioning. Power cycling wakes them.</p></details></section>
 <section class="card spaced"><p class="eyebrow">Better measurements</p><h2>Beacon calibration</h2><div class="steps"><div class="step"><b>01 · Measure</b>Save the layout. Hold the fish still at a measured antenna-to-antenna distance.</div><div class="step"><b>02 · Capture</b>Capture at two or more distances, ideally three. The farthest must be at least twice the nearest.</div><div class="step"><b>03 · Fit & save</b>Fit each beacon, then check the map at a position you did not use for calibration.</div></div>
 <div class="row"><label>Beacon<select id="calBeacon"></select></label><label>Distance · m<input id="calDistance" type="number" min=".15" max="100" step=".05" value=".3"></label><button id="calCapture" class="tonal">Capture readings</button><button id="calApply" class="primary">Fit & save</button><button id="calClear">Clear captures</button></div><p id="calStatus" role="status" aria-live="polite">Each capture takes about 8–16 seconds and stops swimming.</p><div class="table-wrap"><table><thead><tr><th>Distance</th><th>Median RSSI</th><th>Variation</th><th>Samples</th><th>Actions</th></tr></thead><tbody id="calRows"></tbody></table></div><details><summary>Calibration tips & limits</summary><p class="hint">Keep antenna height and orientation consistent. Recalibrate after replacing boards, moving antennas or changing transmit power. Captures stay until reload; fitted settings persist. Variation uses filtered telemetry. The map is approximate and does not enforce a pool boundary.</p></details></section></div>
 <div class="panel" id="panelTune" role="tabpanel" aria-labelledby="navTune" hidden><div class="panel-title"><div><p class="eyebrow">Find the balance</p><h2>Swim tuning</h2></div><span class="chip">Saved on the fish</span></div><div class="two-col"><section class="card"><h2>Straight-swimming trim</h2><p class="hint">Check left and right first. Then center steering and adjust trim by 2–5 points between short swims.</p><label>Neutral correction <output id="trimValue" class="trim-value">0</output><input id="trim" type="range" min="-50" max="50" step="1" value="0"></label><label><input id="flip" type="checkbox">Reverse left / right</label><div class="row spaced"><button id="saveSteering" class="primary">Apply & save steering</button><button id="resetTrim">Zero trim</button></div><p id="steeringStatus" role="status">Applying stops swimming and centers steering. Trim and reversal apply in every mode.</p></section><section class="card"><h2>Tail stroke</h2><label>Steering method<select id="mode" class="full"><option value="time">Stroke time bias</option><option value="amp">Stroke strength bias</option></select></label><p class="hint">Time bias changes how long each stroke lasts. Strength bias changes the relative power of the strokes.</p><button data-cmd="save" class="tonal">Save tuning on fish</button><div class="note spaced">Retest neutral trim after changing tail hardware, frequency, strength or steering method.</div><p class="hint">Use the Drive tab for short, low-strength test swims.</p></section></div></div>
@@ -141,7 +141,76 @@ async function savePool(){if(calibrating)throw Error('Wait for calibration to fi
 $('savePool').onclick=()=>savePool().catch(e=>log(e.message));
 $('scan').onclick=async()=>{if(calibrating)return;await stop();if(await safe('ble')){scanning=true;await safe('beacons')}};
 $('home').onclick=async()=>{if(calibrating)return;const target=Number($('target').value);try{await savePool();$('target').value=target;await stop();const r=await safe('arrival '+$('arrival').value);if(r){scanning=true;await safe('beacon '+target)}}catch(e){log(e.message)}};
-$('findBeacons').onclick=async()=>{try{const found=await api('discover',{port:4211});$('beaconLinks').replaceChildren();for(const b of found){const a=document.createElement('a');a.href='http://'+b.ip+'/';a.target='_blank';a.rel='noopener';a.textContent=b.status;const p=document.createElement('p');p.append(a);$('beaconLinks').append(p)}log(found.length+' Wi-Fi beacon(s) found')}catch(e){log(e.message)}};
+let knownBeacons=[],beaconRequests=0;
+try{const saved=JSON.parse(localStorage.getItem('flapper.beacons')||'[]');if(Array.isArray(saved))knownBeacons=saved.filter(b=>typeof b.ip==='string'&&typeof b.status==='string'&&/^device=beacon /.test(b.status)).slice(0,32)}catch(e){}
+function rememberBeacons(){localStorage.setItem('flapper.beacons',JSON.stringify(knownBeacons))}
+function renderBeacons(){
+ $('beaconLinks').replaceChildren();
+ for(const b of knownBeacons){
+  const id=(b.status.match(/(?:^|\s)id=(\d+)/)||[])[1]||'?';
+  const mac=(b.status.match(/(?:^|\s)mac=(\S+)/)||[])[1];
+  const row=document.createElement('div');row.className='row spaced';
+  const label=document.createElement('strong');label.textContent='Beacon '+id+' · '+b.ip;
+  const button=document.createElement('button');button.textContent='Blink to identify';button.className='tonal';button.setAttribute('aria-label','Blink beacon '+id+' at '+b.ip);
+  const link=document.createElement('a');link.href='http://'+b.ip+'/';link.target='_blank';link.rel='noopener';link.textContent='Setup';
+  const result=document.createElement('span');result.className='hint';result.setAttribute('role','status');
+  const sleepButton=document.createElement('button'),wakeButton=document.createElement('button'),power=document.createElement('span'),cancelButton=document.createElement('button');
+  sleepButton.textContent='Sleep';wakeButton.textContent='Wake';cancelButton.textContent='Cancel request';cancelButton.hidden=true;power.className='chip';
+  power.textContent=/\bmode=sleeping\b/.test(b.status)?'Last known: sleeping':'Last known: awake';
+  sleepButton.setAttribute('aria-label','Sleep beacon '+id);wakeButton.setAttribute('aria-label','Wake beacon '+id);
+  let busy=false,cancelled=false;
+  function setBusy(value){busy=value;beaconRequests+=value?1:-1;$('findBeacons').disabled=beaconRequests>0;button.disabled=value;sleepButton.disabled=value;wakeButton.disabled=value;cancelButton.hidden=!value}
+  cancelButton.onclick=()=>{cancelled=true;result.textContent='Cancelling retries…'};
+  async function control(command){
+   if(busy)return;setBusy(true);cancelled=false;
+   const deadline=Date.now()+45000;let lastError='No reply';
+   result.textContent='Waiting for beacon '+id+' · retrying for up to 45 seconds';
+   try{
+    while(Date.now()<deadline&&!cancelled){
+     try{
+      const check=await api('command',{ip:b.ip,port:4211,command:'status'});
+      const actual=(check.reply.match(/(?:^|\s)id=(\d+)/)||[])[1];
+      const actualMac=(check.reply.match(/(?:^|\s)mac=(\S+)/)||[])[1];
+      if(!check.reply.startsWith('device=beacon ')||actual!==id||(mac&&actualMac!==mac)){
+       const e=Error('Device identity changed. Find beacons again before sending commands.');e.terminal=true;throw e;
+      }
+      if(cancelled)break;
+      const response=await api('command',{ip:b.ip,port:4211,command});
+      const expected=command==='identify'?'ok identifying':command==='sleep'?'ok beacon sleeping':'ok beacon awake';
+      if(!response.reply.startsWith(expected)){const e=Error(response.reply);e.terminal=true;throw e}
+      if(command==='identify')result.textContent='Blink requested · 8 seconds';
+      else{
+       const mode=command==='sleep'?'sleeping':'awake';
+       power.textContent='Last known: '+mode;result.textContent='Beacon '+id+' · '+mode;
+       b.status=check.reply.replace(/\s+mode=\S+/g,'')+' mode='+mode;rememberBeacons();
+      }
+      log('Beacon '+id+' → '+response.reply);return;
+     }catch(e){if(e.terminal)throw e;lastError=e.message}
+     await new Promise(resolve=>setTimeout(resolve,300));
+    }
+    throw Error(cancelled?'Request cancelled':'Timed out: '+lastError);
+   }catch(e){result.textContent='Beacon request: '+e.message;log(result.textContent)}finally{setBusy(false)}
+  }
+  button.onclick=()=>control('identify');sleepButton.onclick=()=>control('sleep');wakeButton.onclick=()=>control('wake');
+  row.append(label,button,link,result,sleepButton,wakeButton,power,cancelButton);$('beaconLinks').append(row);
+ }
+}
+$('findBeacons').onclick=async()=>{
+ if(beaconRequests)return;
+ $('findBeacons').disabled=true;
+ try{
+  const found=await api('discover',{port:4211});
+  for(const b of found){
+   const mac=(b.status.match(/(?:^|\s)mac=(\S+)/)||[])[1];
+   knownBeacons=knownBeacons.filter(old=>old.ip!==b.ip&&(!mac||!old.status.includes('mac='+mac)));
+   knownBeacons.push(b);
+  }
+  knownBeacons=knownBeacons.slice(-32);rememberBeacons();renderBeacons();
+  if(!knownBeacons.length)$('beaconLinks').textContent='No beacons found. Discover them while awake before putting them to sleep.';
+  log(found.length+' beacon(s) responding; '+knownBeacons.length+' remembered. Sleeping beacons may miss discovery.');
+ }catch(e){log(e.message)}finally{$('findBeacons').disabled=false}
+};
+renderBeacons();
 async function poll(){if(!connected||sleeping||pollBusy||document.hidden||driveBusy)return;pollBusy=true;try{
  const r=await send('status',true);readSteering(r.reply);$('status').textContent=r.reply;const mode=(r.reply.match(/control=(\w+)/)||[])[1];for(const b of document.querySelectorAll('[data-cmd]')){b.setAttribute('aria-pressed',String(b.dataset.cmd===mode))}
  estimate=layoutDirty?null:r.position||null;if(layoutDirty)$('position').textContent='Save changed pool settings to update the position estimate.';if(estimate)$('position').textContent=estimate.valid?'ROUGH RSSI estimate: x='+estimate.x.toFixed(2)+' m, y='+estimate.y.toFixed(2)+' m; range-fit residual '+estimate.residual.toFixed(2)+' m (not an accuracy guarantee).':estimate.reason;draw();

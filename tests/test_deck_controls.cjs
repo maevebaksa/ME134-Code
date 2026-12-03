@@ -3,11 +3,13 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const html = fs.readFileSync('tools/deck.html', 'utf8');
-const calls = [], events = {}, elements = {};
+const calls = [], requests = [], events = {}, elements = {};
+let identifyFailure=false, wrongBeacon=false, beaconTimeouts=0;
+const stored={};
 function element() {
   return {value:'', checked:false, textContent:'', dataset:{}, disabled:false,
-    attributes:{},focus(){},addEventListener(name,fn){this[name]=fn}, setAttribute(name,value){this.attributes[name]=value}, append(){},
-    replaceChildren(){}, add(option){if(!this.value)this.value=option.value}, setPointerCapture(){},
+    children:[],attributes:{},focus(){},addEventListener(name,fn){this[name]=fn}, setAttribute(name,value){this.attributes[name]=value}, append(...items){this.children.push(...items)},
+    replaceChildren(...items){this.children=items}, add(option){if(!this.value)this.value=option.value}, setPointerCapture(){},
     getContext(){return new Proxy({}, {get:()=>()=>{}})}};
 }
 for (const match of html.matchAll(/id="([^"]+)"/g)) elements[match[1]]=element();
@@ -21,11 +23,19 @@ const context = vm.createContext({
     addEventListener:(name,fn)=>events[name]=fn,hasFocus:()=>true,hidden:false},
   window:{addEventListener:(name,fn)=>events[name]=fn,open(){}},
   navigator:{getGamepads:()=>[gamepad]},performance:{now:()=>1000},
-  localStorage:{getItem:()=>null,setItem(){}},Option:function(label,value){this.value=String(value)},
+  localStorage:{getItem:key=>stored[key]??null,setItem(key,value){stored[key]=value}},Option:function(label,value){this.value=String(value)},
   requestAnimationFrame:fn=>frame=fn,setInterval(){},
   fetch:async(path,options)=>{
     if(!options)return {json:async()=>({width:2,height:1,beacons:[{id:1,x:0,y:0,rssi1m:-59,exponent:2}]})};
     const body=JSON.parse(options.body);
+    requests.push({path,...body});
+    if(body.ip==='192.0.2.20'&&body.command==='status'){
+      if(beaconTimeouts>0){--beaconTimeouts;return {ok:false,json:async()=>({error:'No reply'})}}
+      return {ok:true,json:async()=>({reply:'device=beacon id='+(wrongBeacon?'9':'3')+' mode=awake poll=10'})};
+    }
+    if(body.ip==='192.0.2.20'&&['sleep','wake'].includes(body.command))return {ok:true,json:async()=>({reply:body.command==='sleep'?'ok beacon sleeping poll=10 id=3':'ok beacon awake id=3'})};
+    if(path==='/api/discover')return {ok:true,json:async()=>[{ip:'192.0.2.20',status:'device=beacon id=3 tx=-12'}]};
+    if(body.command==='identify')return {ok:true,json:async()=>({reply:identifyFailure?'err no identification LED configured':'ok identifying id=3 seconds=8'})};
     if(path==='/api/calibration/capture')return new Promise(resolve=>{captureResolve=()=>resolve({ok:true,json:async()=>({rssi:-50,spread:1,count:20})})});
     if(path==='/api/calibration/fit')return {ok:true,json:async()=>({rssi1m:-61,exponent:2.4,residual:.5})};
     if(path==='/api/layout')return {ok:true,json:async()=>body};
@@ -92,8 +102,24 @@ const settle=()=>new Promise(resolve=>setImmediate(resolve));
   assert.equal(elements.panelSystem.hidden,false);assert.equal(calls.at(-1),'standby');
   elements.navSystem.onkeydown({key:'Home',preventDefault(){}});
   assert.equal(elements.panelDrive.hidden,false);
+  await elements.findBeacons.onclick();
+  assert.equal(JSON.parse(stored['flapper.beacons'])[0].ip,'192.0.2.20');
+  const beaconRow=elements.beaconLinks.children[0];
+  assert.match(beaconRow.children[0].textContent,/Beacon 3/);
+  await beaconRow.children[1].onclick();
+  assert.deepEqual(requests.at(-1),{path:'/api/command',ip:'192.0.2.20',port:4211,command:'identify'});
+  assert.match(beaconRow.children[3].textContent,/8 seconds/);
+  identifyFailure=true;await beaconRow.children[1].onclick();
+  assert.match(beaconRow.children[3].textContent,/no identification LED/);
+  assert.equal(beaconRow.children[1].disabled,false);
+  await beaconRow.children[4].onclick();assert.equal(requests.at(-1).command,'sleep');assert.match(beaconRow.children[6].textContent,/sleeping/);
+  beaconTimeouts=2;await beaconRow.children[5].onclick();assert.equal(beaconTimeouts,0);assert.equal(requests.at(-1).command,'wake');assert.match(beaconRow.children[6].textContent,/awake/);
+  wrongBeacon=true;await beaconRow.children[5].onclick();assert.equal(requests.at(-1).command,'status');
+  assert.match(beaconRow.children[3].textContent,/identity changed/);
   console.log('Gamepad drive/release, mode transition, camera focus, disconnect and sleep/wake checks passed');
   console.log('Calibration capture, motion inhibition, cancellation and saved fit checks passed');
   console.log('Saved trim/reversal, status sync and no double inversion checks passed');
   console.log('Tab visibility, keyboard navigation and manual-drive stop/inhibition checks passed');
+  console.log('Beacon identification targets selected beacon IP/port and reports errors');
+  console.log('Beacon sleep/wake retries, remembered addresses and identity mismatch rejection passed');
 })().catch(error=>{console.error(error);process.exitCode=1});

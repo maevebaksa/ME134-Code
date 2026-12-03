@@ -1,5 +1,8 @@
 #pragma once
 #include <Arduino.h>
+#if __has_include("secrets.h")
+#include "secrets.h"
+#endif
 
 // Flap tuning. Lives in RAM, copied to RTC memory across deep sleep,
 // and written to flash only on "save" / portal save.
@@ -37,8 +40,13 @@ struct TagCfg {
 };
 
 struct Config {
+#if defined(DEFAULT_WIFI_SSID) && defined(DEFAULT_WIFI_PASS)
+  char     ssid[33] = DEFAULT_WIFI_SSID;
+  char     pass[65] = DEFAULT_WIFI_PASS;
+#else
   char     ssid[33] = "Kollective";
   char     pass[65] = "at_tufts";
+#endif
   bool     useStatic = true;       // static IP skips DHCP: much faster/cheaper reconnects
   char     ip[16]   = "192.168.0.110";
   char     gw[16]   = "192.168.0.1";

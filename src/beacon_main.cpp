@@ -5,12 +5,40 @@
 #include <WebServer.h>
 #include <Preferences.h>
 #include <NimBLEDevice.h>
+#include <esp_sleep.h>
 #include "networks.h"
+#include "beacon_identify.h"
+#include "beacon_sleep.h"
+#ifndef BEACON_LED_PIN
+#define BEACON_LED_PIN -1
+#endif
+#ifndef BEACON_LED_ACTIVE_LOW
+#define BEACON_LED_ACTIVE_LOW 0
+#endif
+static uint8_t id = 1;
+static bool sleeping = false;
+static constexpr uint32_t SLEEP_SECONDS = 10, RTC_MAGIC = 0xBEAC0011;
+RTC_DATA_ATTR static uint32_t sleepMagic = 0;
+RTC_DATA_ATTR static bool sleepWanted = false;
+RTC_DATA_ATTR static uint8_t wakeNetwork = 0;
+static uint32_t bootAt = 0, awakeUntil = 0, sleepAt = 0;
+static bool listening = false, sleepPending = false;
+static BeaconIdentify identification;
+static void ledService() {
+  if (BEACON_LED_PIN < 0) return;
+  bool on = identification.on(millis());
+  digitalWrite(BEACON_LED_PIN, on != bool(BEACON_LED_ACTIVE_LOW) ? HIGH : LOW);
+}
+static String identify() {
+  if (BEACON_LED_PIN < 0) return "err no identification LED configured";
+  identification.start(millis()); ledService();
+  if (sleeping) { sleepPending = false; listening = true; awakeUntil = millis() + 8500; }
+  return "ok identifying id=" + String(id) + " seconds=8";
+}
 
 static Config cfg;
 static WebServer web(80);
 static WiFiUDP udp;
-static uint8_t id = 1;
 static int8_t tx = -12;
 #if CONFIG_IDF_TARGET_ESP32
 static constexpr int TX_MIN = -12, TX_MAX = 9;
@@ -35,12 +63,83 @@ static void advertise() {
   adv->setAdvertisementData(data);
   adv->setMinInterval(80);   // 50 ms in 0.625 ms units
   adv->setMaxInterval(160);
-  adv->start();
+  if (!sleeping) adv->start();
 }
 static String status() {
   return "device=beacon id=" + String(id) + " tx=" + String(tx) +
+    " mode=" + String(sleeping ? "sleeping" : "awake") + " poll=" + String(SLEEP_SECONDS) +
+    " mac=" + WiFi.macAddress() +
+    " identifying=" + String(identification.active ? 1 : 0) + " led_pin=" + String(BEACON_LED_PIN) +
     " tx_actual=" + String(NimBLEDevice::getPower(NimBLETxPowerType::Advertise)) +
     " ip=" + WiFi.localIP().toString() + " rssi=" + String(WiFi.RSSI());
+}
+static String beaconControl(const String &command) {
+  if (command == "identify") return identify();
+  if (command == "sleep") {
+    sleeping = true; NimBLEDevice::getAdvertising()->stop();
+    identification.active = false; ledService();
+    sleepWanted = true; sleepMagic = RTC_MAGIC; sleepPending = true; sleepAt = millis() + 350;
+    return "ok beacon sleeping poll=" + String(SLEEP_SECONDS) + " id=" + String(id);
+  }
+  if (command == "wake") {
+    sleepWanted = false; sleepPending = false;
+    if (sleeping) { sleeping = false; advertise(); }
+    return "ok beacon awake id=" + String(id);
+  }
+  return status();
+}
+static void sleepService() {
+  if (!sleeping) return;
+  uint32_t now = millis();
+  bool due = beaconSleepDue(now, bootAt, listening, awakeUntil, sleepPending, sleepAt);
+  if (!due) return;
+  sleepWanted = true; sleepMagic = RTC_MAGIC;
+  // If this network did not connect, try the next shared network on the next wake.
+  if (count) wakeNetwork = connected ? (nextNet+count-1)%count : nextNet%count;
+  identification.active = false; ledService();
+  WiFi.disconnect(true, false);
+  esp_sleep_enable_timer_wakeup(uint64_t(SLEEP_SECONDS)*1000000ULL);
+  esp_deep_sleep_start();
+}
+// USB provisioning keeps one identical firmware image for every beacon.
+// Commands never reveal network passwords. IDs persist in NVS across reflashes.
+static void serialService() {
+  static char line[48];
+  static unsigned used = 0;
+  static bool overflow = false;
+  for (int budget = 64; budget && Serial.available(); --budget) {
+    char c = Serial.read();
+    if (c == '\r') continue;
+    if (c != '\n') {
+      if (used < sizeof(line)-1 && !overflow) line[used++] = c;
+      else overflow = true;
+      continue;
+    }
+    line[used] = 0;
+    if (overflow) Serial.println("err command too long");
+    else if (!strcmp(line, "status")) Serial.println(status());
+    else if (!strcmp(line, "identify") || !strcmp(line, "sleep") || !strcmp(line, "wake"))
+      Serial.println(beaconControl(line));
+    else if (!strcmp(line, "identity")) {
+      Serial.printf("chip=%s mac=%012llX beacon=%u\n", ESP.getChipModel(),
+                    (unsigned long long)ESP.getEfuseMac(), id);
+    } else {
+      int newId; char extra;
+      if (sscanf(line, "id %d %c", &newId, &extra) != 1 || newId < 1 || newId > 16)
+        Serial.println("err commands: status | identity | identify | sleep | wake | id <1..16>");
+      else {
+        Preferences p;
+        if (!p.begin("beacon", false)) Serial.println("err storage unavailable");
+        else {
+          bool saved = p.putUChar("id", newId) == 1;
+          p.end();
+          if (!saved) Serial.println("err ID not saved");
+          else { id = newId; advertise(); Serial.println("ok " + status()); }
+        }
+      }
+    }
+    used = 0; overflow = false;
+  }
 }
 static void openAP() {
   if (ap) return;
@@ -53,6 +152,10 @@ static void openAP() {
 static const char PAGE[] PROGMEM = R"HTML(<!doctype html><meta name=viewport content="width=device-width,initial-scale=1">
 <title>Fish beacon setup</title><style>body{font:20px system-ui;max-width:32rem;margin:2rem auto}input,button{font:inherit;padding:8px;margin:6px}label{display:block}</style>
 <h1>Fish beacon</h1><p>Give each beacon a unique ID (1–16). Wi-Fi uses DHCP to avoid IP collisions with the fish.</p>
+<form method=post action=/identify><button>Blink to identify (8 seconds)</button></form>
+<form method=post action=/sleep><button>Deep sleep</button></form>
+<form method=post action=/wake><button>Wake beacon</button></form>
+<p>Sleep stops BLE and wakes every 10 seconds to check Wi-Fi for a Wake command. Use the Deck's retrying Wake button. Power cycling starts awake.</p>
 <form method=post action=/configure><label>Beacon ID <input name=id type=number min=1 max=16 required></label>
 <label>BLE power (dBm) <input name=tx type=number min=%TX_MIN% max=%TX_MAX% value=-12 required></label>
 <button>Save beacon</button></form><h2>Wi-Fi</h2><p>Leave this form alone to keep the shared firmware networks.</p>
@@ -61,7 +164,11 @@ static const char PAGE[] PROGMEM = R"HTML(<!doctype html><meta name=viewport con
 <p><a href=/status>Status</a> · <a href=/scan>Scan networks</a></p>)HTML";
 
 void setup() {
+  bootAt = millis();
+  sleeping = esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER && sleepMagic == RTC_MAGIC && sleepWanted;
+  if (!sleeping) { sleepWanted = false; wakeNetwork = 0; }
   Serial.begin(115200);
+  if (BEACON_LED_PIN >= 0) { pinMode(BEACON_LED_PIN, OUTPUT); ledService(); }
   settingsLoad(cfg);
   Preferences p; p.begin("beacon", true);
   id = constrain(p.getUChar("id", 1), 1, 16);
@@ -69,12 +176,18 @@ void setup() {
   NimBLEDevice::init("FishBeacon");
   advertise();
   count = networkList(cfg, networks, true);
+  if (sleeping && count) nextNet = wakeNetwork % count;
   WiFi.persistent(false); WiFi.mode(WIFI_STA); WiFi.setAutoReconnect(true);
   web.on("/", [] {
     String page(PAGE); page.replace("%TX_MIN%", String(TX_MIN)); page.replace("%TX_MAX%", String(TX_MAX));
     web.send(200, "text/html", page);
   });
   web.on("/status", [] { web.send(200, "text/plain", status()); });
+  web.on("/identify", HTTP_POST, [] {
+    String result = identify(); web.send(result.startsWith("ok") ? 200 : 400, "text/plain", result);
+  });
+  web.on("/sleep", HTTP_POST, [] { web.send(200, "text/plain", beaconControl("sleep")); });
+  web.on("/wake", HTTP_POST, [] { web.send(200, "text/plain", beaconControl("wake")); });
   web.on("/scan", [] {
     String s;
     int n = WiFi.scanNetworks();
@@ -103,8 +216,15 @@ void setup() {
   attemptAt = millis() - 15000;
 }
 void loop() {
+  serialService();
+  ledService();
   if (WiFi.status() == WL_CONNECTED) {
-    if (!connected) { connected = true; Serial.println(status()); }
+    if (!connected) {
+      connected = true;
+      if (sleeping && !listening) { listening = true; awakeUntil = millis()+3000; }
+      Serial.println("wifi_ssid=" + WiFi.SSID());
+      Serial.println(status());
+    }
   } else {
     connected = false;
     if (millis() - attemptAt >= 15000) {
@@ -122,9 +242,11 @@ void loop() {
   if (size) {
     char buf[64]; int n = udp.read(buf, sizeof(buf) - 1); buf[max(n, 0)] = 0;
     String command(buf); command.trim();
-    if (command == "status" || command == "discover") {
-      String s = status(); udp.beginPacket(udp.remoteIP(), udp.remotePort()); udp.print(s); udp.endPacket();
+    if (command == "status" || command == "discover" || command == "identify" || command == "sleep" || command == "wake") {
+      String s = beaconControl(command);
+      udp.beginPacket(udp.remoteIP(), udp.remotePort()); udp.print(s); udp.endPacket();
     }
   }
+  sleepService();
   delay(2);
 }

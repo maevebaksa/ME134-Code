@@ -61,13 +61,53 @@ C6 boards, give each WROOM beacon its previous unique ID and **repeat RSSI
 calibration**: different antennas and radios change signal-to-distance readings.
 The Wi-Fi setup page, shared networks, discovery port and BLE protocol are the same.
 
-Each beacon broadcasts BLE even while Wi-Fi is unavailable. After unsuccessful
+Each awake beacon broadcasts BLE even while Wi-Fi is unavailable. After unsuccessful
 connection attempts it opens `FishBeacon-<id>-<chip suffix>`, password `flapper1234`,
 with setup at `http://192.168.4.1`. Its normal Wi-Fi IP also serves the setup page.
 The page configures and saves ID, transmit power, and an additional Wi-Fi network.
 The scan endpoint shows nearby SSIDs and Wi-Fi signal strength, never passwords.
 If you use only a shared network, discovery on the Deck finds the page without
 joining the setup AP. All beacons start as ID 1: assign unique IDs before navigation.
+
+### Identify, sleep and wake beacons
+
+In **Pool → Find & identify physical beacons**, select **Find beacons on Wi-Fi**
+while the boards are awake. Each row shows the beacon ID and IP, a setup link,
+**Blink to identify**, **Sleep**, and **Wake**. The Deck remembers these rows across
+reloads. Status badges are explicitly the last known state, not a live guarantee.
+Before sending a command it checks the beacon ID and, when available, chip MAC;
+if the address now belongs to another device it asks you to rediscover instead.
+
+Blink flashes the user LED for eight seconds without blocking BLE or networking.
+The WROOM-32E build assumes the common GPIO 2 active-high user LED; some development
+boards have a different LED or only an uncontrollable power light. Confirm this
+on the actual board. `BEACON_LED_PIN` and `BEACON_LED_ACTIVE_LOW` in the build target
+select the wiring. XIAO-C6 uses GPIO 15 active-low. Other targets with no LED pin
+configured return an error instead of claiming to blink.
+
+Sleep stops BLE, acknowledges the command, then enters timer-based deep sleep for
+10 seconds. Each wake allows up to eight seconds to reconnect; after connecting,
+it listens for three seconds before sleeping again. Failed networks rotate on
+successive wakes. Wi-Fi and BLE are off during deep sleep. The Deck retries requests
+for up to 45 seconds, with a per-row Cancel button. Wake resumes BLE and stays awake.
+Blink during a polling window extends it long enough to finish identification.
+Power cycling starts awake. Sleeping beacons cannot contribute to localization.
+Discovery can miss sleeping boards; discover them before sleeping and retain their
+DHCP leases/reservations. If an IP changes, rediscover while the board is awake.
+
+UDP port 4211 accepts `identify`, `sleep`, `wake`, `status`, and `discover`. Setup
+pages also have POST buttons for identify/sleep/wake, but the Deck is preferable
+for catching a sleeping board. These controls identify/control the beacon; they
+do not install firmware over Wi-Fi.
+
+### Assign IDs over USB
+
+The same beacon firmware image can be flashed to every board. At 115200 baud,
+newline-terminated `identity` reports chip/MAC/current ID, `id N` saves an ID from
+1–16, and `status` reports the Wi-Fi address without revealing credentials.
+IDs persist across reflashes that preserve NVS. Assign and label one board at a
+time; never give two active beacons the same ID. No erase is needed to change IDs.
+USB also accepts `identify`, `sleep`, and `wake` while the CPU is awake.
 
 ## Run on Steam Deck
 
