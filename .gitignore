@@ -8,3 +8,4 @@ tests/*.exe
 android/local.properties
 android/.gradle/
 android/**/build/
+beacon-inventory.local.json

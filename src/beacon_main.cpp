@@ -47,9 +47,12 @@ static constexpr int TX_MIN = -24, TX_MAX = 20;
 #endif
 static bool ap = false, connected = false;
 static uint32_t attemptAt = 0;
+static uint32_t connectAt = 0;
+static bool connectPending = false;
 static int nextNet = 0;
 static Net networks[MAX_NETS];
 static int count = 0;
+static volatile uint8_t disconnectReason = 0;
 
 static void advertise() {
   auto adv = NimBLEDevice::getAdvertising();
@@ -118,6 +121,18 @@ static void serialService() {
     line[used] = 0;
     if (overflow) Serial.println("err command too long");
     else if (!strcmp(line, "status")) Serial.println(status());
+    else if (!strcmp(line, "network")) {
+      Serial.printf("wifi_status=%d reason=%u configured_networks=%d\n", (int)WiFi.status(), disconnectReason, count);
+      for (int i=0; i<count; ++i) Serial.printf("configured_ssid=%s\n", networks[i].ssid);
+    } else if (!strcmp(line, "scan")) {
+      connectPending = false;
+      WiFi.disconnect(false, false); delay(200);
+      int n=WiFi.scanNetworks();
+      Serial.printf("scan_count=%d\n", n);
+      for (int i=0; i<n; ++i) Serial.printf("ssid=%s rssi=%d channel=%d auth=%d\n", WiFi.SSID(i).c_str(), WiFi.RSSI(i), WiFi.channel(i), (int)WiFi.encryptionType(i));
+      WiFi.scanDelete();
+      attemptAt = millis()-15000;
+    }
     else if (!strcmp(line, "identify") || !strcmp(line, "sleep") || !strcmp(line, "wake"))
       Serial.println(beaconControl(line));
     else if (!strcmp(line, "identity")) {
@@ -126,7 +141,7 @@ static void serialService() {
     } else {
       int newId; char extra;
       if (sscanf(line, "id %d %c", &newId, &extra) != 1 || newId < 1 || newId > 16)
-        Serial.println("err commands: status | identity | identify | sleep | wake | id <1..16>");
+        Serial.println("err commands: status | identity | identify | sleep | wake | network | scan | id <1..16>");
       else {
         Preferences p;
         if (!p.begin("beacon", false)) Serial.println("err storage unavailable");
@@ -177,7 +192,11 @@ void setup() {
   advertise();
   count = networkList(cfg, networks, true);
   if (sleeping && count) nextNet = wakeNetwork % count;
-  WiFi.persistent(false); WiFi.mode(WIFI_STA); WiFi.setAutoReconnect(true);
+  WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t info) {
+    if (info.wifi_sta_disconnected.reason != WIFI_REASON_STA_LEAVING)
+      disconnectReason = info.wifi_sta_disconnected.reason;
+  }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+  WiFi.persistent(false); WiFi.mode(WIFI_STA); WiFi.setAutoReconnect(false);
   web.on("/", [] {
     String page(PAGE); page.replace("%TX_MIN%", String(TX_MIN)); page.replace("%TX_MAX%", String(TX_MAX));
     web.send(200, "text/html", page);
@@ -232,10 +251,16 @@ void loop() {
       if (!count || nextNet >= count) { openAP(); nextNet = 0; }
       if (count) {
         WiFi.disconnect();
-        WiFi.config(IPAddress(), IPAddress(), IPAddress());
-        WiFi.begin(networks[nextNet].ssid, networks[nextNet].pass); ++nextNet;
+        // Let the asynchronous disconnect event settle before starting a join.
+        connectPending = true; connectAt = millis()+200;
       }
     }
+  }
+  if (connectPending && (int32_t)(millis()-connectAt) >= 0) {
+    connectPending = false;
+    WiFi.config(IPAddress(), IPAddress(), IPAddress());
+    Serial.printf("wifi_begin_result=%d\n", (int)WiFi.begin(networks[nextNet].ssid, networks[nextNet].pass));
+    ++nextNet;
   }
   web.handleClient();
   int size = udp.parsePacket();
