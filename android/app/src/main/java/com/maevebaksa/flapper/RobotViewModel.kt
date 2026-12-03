@@ -116,7 +116,9 @@ class RobotViewModel(app: Application) : AndroidViewModel(app) {
             busy = true
             addLog("> $cmd")
             val timeout = if (cmd == "sleep") 5_000L else 30_000L
-            val r = client.send(ip, portNum, cmd, timeout)
+            val hz = "%.1f".format(Locale.US, frequency)
+            val command = if (cmd in listOf("tag", "yellow", "track", "ble")) "$cmd ${strength.roundToInt()} $hz" else cmd
+            val r = client.send(ip, portNum, command, timeout)
             busy = false
             handleReply(r)
             when {

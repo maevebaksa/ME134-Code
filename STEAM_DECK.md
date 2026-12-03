@@ -400,11 +400,12 @@ recorded. Repeated errors are rate limited; counters retain their full totals fo
 the current boot. No Wi-Fi passwords or raw command payloads are stored in this history.
 
 Over USB serial at 115200 baud, `diag`, `logs <cursor>`, and `status` provide the
-same diagnostic information. `standby` stops the fish; other control commands
-remain on UDP. USB reads require a monitor that asserts DTR.
+same diagnostic information. `standby` stops the fish; the bounded camera bench
+commands below support USB verification. Normal controls remain on UDP.
+USB reads require a monitor that asserts DTR.
 USB replies are queued in small chunks to avoid dropping long log pages.
 With the preview open, USB `frame` returns `frame <base64 JPEG>` for the latest
-preview image, capped at 32 KB before encoding. AprilTag preview contrast is
+preview image, capped at 128 KB before encoding. AprilTag preview contrast is
 adjusted for display; the detector still receives the original grayscale data.
 Each AprilTag startup also runs a synthetic tag36h11 decoder self-test and records
 its result. The test does not command the motor.
@@ -448,10 +449,28 @@ remain separate.
 
 A separate fish control-loop guard records the last operation if the loop stops
 progressing for 20 seconds, disables the motor driver, and restarts in standby.
-It is suspended during firmware uploads. This provides recovery and evidence for
-the observed Yellow-mode stall; it does not establish the original blocking call
-or prove that the underlying hang is eliminated. The new log contains
+It is suspended during firmware uploads. This is fallback protection, not the
+Yellow-mode fix. USB tracing reproduced the old control loop stalled in the
+synchronous `AsyncUDP::writeTo` reply while the camera task continued capturing.
+The fish now uses a dedicated nonblocking BSD UDP socket worker and a four-entry
+reply queue. Network calls no longer run in the motor/control loop. Excess
+datagrams/replies are dropped instead of blocking control. `udp_rx`, `udp_tx`, and
+`udp_drop` status fields expose transport activity. The guard log contains
 `control stalled stage=...` followed by `recovered control stall; standby`.
+
+USB `test yellow` and `test tag` run the camera with motor strength forced to zero
+in RAM. `test end` stops the camera and restores the previous tune. During a tag
+bench test, `test flap` requires the forward tag action and permits five seconds
+at 45% strength / 2.5 Hz, then stops and restores the original tune automatically.
+USB `yellowcolor ...` supports calibration, and `save` is refused during a bench
+test. On this fish, `yellowcolor 20 78 0.20 0.25` recovered the washed-out yellow
+square without loosening the square geometry tests; those settings are saved.
+
+Deck and Android mode commands now include the selected strength and frequency,
+for example `tag 45 2.5`. Otherwise a previous small joystick deflection could
+leave automatic modes using 1% strength even when the Deck slider showed 45%.
+Bare `tag`, `yellow`, and `ble` commands remain supported. Deck slider changes in
+automatic modes use `autopower <strength> <Hz>` without restarting the camera.
 
 AprilTag preview encoding is capped at five frames per second and releases the
 camera buffer before JPEG encoding. Detection remains VGA; hardware logs are

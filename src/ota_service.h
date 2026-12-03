@@ -7,6 +7,9 @@
 #include <esp_ota_ops.h>
 #include "settings.h"
 #include "networks.h"
+#if __has_include("flapper_version.h")
+#include "flapper_version.h"
+#endif
 
 // A short, explicitly armed upload window; writes only the inactive OTA slot.
 namespace Ota {

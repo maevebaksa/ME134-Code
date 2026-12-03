@@ -394,6 +394,9 @@ class Flapper(QWidget):
             except Exception as exc: self.input_error = str(exc)
         self.beacon_addresses = self.prefs.get('beacons', {})
         self.build()
+        self.power_timer=QTimer(self); self.power_timer.setSingleShot(True); self.power_timer.timeout.connect(self.send_auto_power)
+        self.strength.valueChanged.connect(lambda _:self.power_timer.start(200))
+        self.frequency.valueChanged.connect(lambda _:self.power_timer.start(200))
         self.timer = QTimer(self); self.timer.timeout.connect(self.tick); self.timer.start(33)
         QApplication.instance().applicationStateChanged.connect(self.app_state)
         self.setStyleSheet(STYLE)
@@ -616,7 +619,12 @@ class Flapper(QWidget):
         if not self.connected or self.updating: self.message('Connect the fish first'); return
         self.camera_generation+=1; self.camera_retry_at=0; self.camera_failures=0
         self.intent.reset(); self.swim_held = False; self.mode = mode; self.show_mode()
-        self.link.command(mode, 'mode:'+mode)
+        command=f'{mode} {self.strength.value()} {self.frequency.value()/10:.1f}' if mode in ('tag','yellow','ble') else mode
+        self.link.command(command, 'mode:'+mode)
+
+    def send_auto_power(self):
+        if self.connected and not self.updating and self.mode in ('tag','yellow','ble'):
+            self.link.command(f'autopower {self.strength.value()} {self.frequency.value()/10:.1f}','power',transition=False)
 
     def stop(self):
         for panel in list(reversed(self.overlays)): panel.reject()

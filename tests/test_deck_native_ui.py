@@ -25,6 +25,16 @@ class FakePad:
 
 
 class NativeUITests(unittest.TestCase):
+    def test_auto_modes_apply_selected_power_instead_of_last_stick_value(self):
+        w=self.w; w.strength.setValue(60); w.frequency.setValue(30)
+        for mode in ('tag','yellow','ble'):
+            w.set_mode(mode)
+            self.assertEqual(w.link.calls[-1],f'{mode} 60 3.0')
+        w.mode='tag'; w.strength.setValue(45); w.send_auto_power()
+        self.assertEqual(w.link.calls[-1],'autopower 45 3.0')
+        before=len(w.link.calls); w.mode='manual'; w.send_auto_power()
+        self.assertEqual(len(w.link.calls),before)
+
     def test_power_buttons_save_and_rearm_at_neutral(self):
         w=self.w; w.tick(); w.gamepad.state=(0.,-.58,set(),True); w.tick()
         w.power_modes['frequency'].click()

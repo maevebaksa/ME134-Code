@@ -14,7 +14,7 @@
 //   status  save  portal  reboot
 #include <Arduino.h>
 #include <WiFi.h>
-#include <AsyncUDP.h>
+#include "udp_transport.h"
 #include <esp_sleep.h>
 #include <esp_pm.h>
 #if __has_include("secrets.h")
@@ -41,10 +41,17 @@ static constexpr uint32_t CONTROL_STALL_MAGIC=0x4353544c;
 static std::atomic<uint32_t> controlBeat{0};
 static std::atomic<bool> controlWatch{false};
 static std::atomic<const char *> controlStage{"startup"};
+static TaskHandle_t controlTask=nullptr;
 static void controlGuard(void *) {
   for (;;) {
     vTaskDelay(pdMS_TO_TICKS(500));
-    if (!controlWatch.load() || uint32_t(millis()-controlBeat.load())<20000) continue;
+    if (!controlWatch.load()) continue;
+    // Standby legitimately waits up to ten seconds for a command.
+    if (uint32_t(millis()-controlBeat.load())>=12000) {
+      Diag::event("control delayed stage=%s age=%lu task=%d",controlStage.load(),
+        (unsigned long)(millis()-controlBeat.load()),controlTask ? int(eTaskGetState(controlTask)) : -1);
+    }
+    if (uint32_t(millis()-controlBeat.load())<20000) continue;
     gpio_set_level((gpio_num_t)D9,0); // disable motor driver without taking LEDC locks
     controlStallReset=CONTROL_STALL_MAGIC;
     Diag::event("control stalled stage=%s; restarting stopped",controlStage.load());
@@ -104,7 +111,6 @@ struct Cmd {
 
 static Config   cfg;
 static State    state = ST_STANDBY;
-static AsyncUDP udp;
 static QueueHandle_t q;
 static bool udpUp = false;
 static bool wantSleep = false, wantReboot = false, wantPortal = false;
@@ -196,25 +202,25 @@ static bool connectAny(uint32_t perNetMs, bool fast) {
 
 static void startUdp() {
   if (udpUp) return;
-  udp.listen(cfg.port);
-  udp.onPacket([](AsyncUDPPacket p) {
+  udpUp=UdpTransport::begin(cfg.port,[](const uint8_t *data,size_t length,IPAddress ip,uint16_t port) {
+    auto respond=[&](const String &text) { UdpTransport::send((const uint8_t *)text.c_str(),text.length(),ip,port); };
     Cmd c;
-    if (p.length() >= sizeof(c.text)) { p.print("err command too long"); return; }
-    size_t n = min(p.length(), sizeof(c.text) - 1);
-    memcpy(c.text, p.data(), n);
+    if (length >= sizeof(c.text)) { respond("err command too long"); return; }
+    size_t n = min(length, sizeof(c.text) - 1);
+    memcpy(c.text, data, n);
     c.text[n] = 0;
     // Read-only diagnostics bypass the motor queue, including during a slow camera teardown.
-    if (!strcmp(c.text,"diag")) { p.print(Diag::summary()); return; }
+    if (!strcmp(c.text,"diag")) { respond(Diag::summary()); return; }
     if (!strcmp(c.text,"logs") || !strncmp(c.text,"logs ",5)) {
       unsigned long cursor=0; char extra;
-      if (strlen(c.text)>4 && sscanf(c.text+5,"%lu %c",&cursor,&extra)!=1) { p.print("err logs <cursor>"); return; }
-      p.print(Diag::read(cursor)); return;
+      if (strlen(c.text)>4 && sscanf(c.text+5,"%lu %c",&cursor,&extra)!=1) { respond("err logs <cursor>"); return; }
+      respond(Diag::read(cursor)); return;
     }
-    c.ip = p.remoteIP();
-    c.port = p.remotePort();
-    if (xQueueSend(q, &c, 0)!=pdTRUE) p.print("err command queue full");
+    c.ip = ip;
+    c.port = port;
+    if (xQueueSend(q, &c, 0)!=pdTRUE) respond("err command queue full");
   });
-  udpUp = true;
+  if(!udpUp) Diag::event("UDP task allocation failed");
 }
 
 static uint8_t psLevel = 1;                         // 0 = radio always on, 1 = wake each DTIM, 2 = max sleep
@@ -348,7 +354,7 @@ static bool setState(State s) {
   rtc.tune = cfg.tune;
   rtc.haveTune = true;
   if (Portal::active()) Portal::end();
-  if (udpUp) udp.close();
+  if (udpUp) UdpTransport::stop();
   WiFi.disconnect(true, false);
   WiFi.mode(WIFI_OFF);
   Motor::holdForDeepSleep();
@@ -370,6 +376,7 @@ static String statusLine() {
            WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "-");
   String s(b);
   s += Ota::status();
+  s += UdpTransport::status();
   s += String(" motion=") + Motor::intendedMotion();
   s += " boot_id=" + String(bootId,HEX) + " reset=" + resetName() + " boot_button=ignored";
   s += " trim=" + String(cfg.tune.trim) + " reverse=" + String(cfg.tune.reverse ? 1 : 0);
@@ -422,6 +429,19 @@ static String handle(String s) {
   if (cmd=="logs") return Diag::read(strtoul(arg.c_str(),nullptr,10));
   if (cmd=="ota") { setState(ST_STANDBY); return Ota::begin(cfg); }
   if (Ota::active && cmd!="status" && cmd!="standby" && cmd!="stop") return "err firmware upload active";
+  const bool autoMode=cmd=="tag" || cmd=="yellow" || cmd=="track" || cmd=="ble";
+  if ((autoMode && arg.length()) || cmd=="autopower") {
+    int strength; float hz; char extra;
+    if(sscanf(arg.c_str(),"%d %f %c",&strength,&hz,&extra)!=2 || strength<0 || strength>100 || !isfinite(hz) || hz<.2f || hz>20)
+      return "err power <0..100> <0.2..20 Hz>";
+    if(cmd=="autopower" && !camMode(state) && state!=ST_BEACON) return "err select automatic mode first";
+    State targetMode=cmd=="tag" ? ST_TAG : cmd=="ble" ? ST_BEACON : ST_TRACK;
+    if(autoMode && state!=targetMode) setState(ST_STANDBY);
+    cfg.tune.strength=strength; cfg.tune.freq=hz;
+    if(autoMode) cfg.tune.bias=0;
+    if(!strength) Motor::flapStop();
+    if(cmd=="autopower") return "ok automatic power";
+  }
   if (cmd == "camera") {
     int locked, exposure, gain, brightness, wb; char extra;
     if (sscanf(arg.c_str(),"%d %d %d %d %d %c",&locked,&exposure,&gain,&brightness,&wb,&extra)!=5 ||
@@ -615,8 +635,9 @@ static String portalHook(const String &c) {
 
 static void reply(const Cmd &c, const String &r) {
   controlStage="UDP reply";
-  size_t n = udp.writeTo((const uint8_t *)r.c_str(), r.length(), c.ip, c.port);
-  if (n!=r.length()) Diag::event("UDP reply short bytes=%u expected=%u",(unsigned)n,(unsigned)r.length());
+  if(!UdpTransport::send((const uint8_t *)r.c_str(),r.length(),c.ip,c.port)) {
+    DIAG_EVERY(5000,"UDP reply queue full");
+  }
 }
 
 static void openPortal() {
@@ -624,7 +645,7 @@ static void openPortal() {
   if (camMode(state)) leaveCam(state);
   Motor::flapStop();
   state = ST_STANDBY;
-  if (udpUp) { udp.close(); udpUp = false; }
+  if (udpUp) { UdpTransport::stop(); udpUp = false; }
   WiFi.disconnect(true, false);
   Portal::begin(cfg, portalHook);
 }
@@ -689,6 +710,7 @@ static bool bootButtonPressed() {
 }
 
 void setup() {
+  controlTask=xTaskGetCurrentTaskHandle();
   bootId = esp_random();
   Diag::begin(bootId,resetName());
   const bool stalledBoot=controlStallReset==CONTROL_STALL_MAGIC;
@@ -746,10 +768,15 @@ static void serialDiagnostics() {
 #if FLAPPER_LOG
   static char line[48]; static size_t used=0; static bool overflow=false;
   static String pending; static size_t sent=0;
+  static bool bench=false; static Tune beforeBench; static uint32_t testUntil=0;
+  if(testUntil && int32_t(millis()-testUntil)>=0) {
+    testUntil=0; setState(ST_STANDBY); cfg.tune=beforeBench; Motor::setTune(cfg.tune); bench=false;
+    Diag::event("AprilTag motor bench test ended");
+  }
   if (!Serial) { pending=""; sent=0; return; }
   if (sent<pending.length()) {
     size_t room=Serial.availableForWrite();
-    size_t amount=min((size_t)64,min(room,pending.length()-sent));
+    size_t amount=min((size_t)256,min(room,pending.length()-sent));
     if (amount) sent+=Serial.write((const uint8_t *)pending.c_str()+sent,amount);
     if (sent<pending.length()) return;
     pending=""; sent=0;
@@ -763,6 +790,24 @@ static void serialDiagnostics() {
     else if (!strcmp(line,"frame")) pending=CamServer::debugFrame();
     else if (!strcmp(line,"status")) pending=statusLine();
     else if (!strcmp(line,"standby")) { setState(ST_STANDBY); pending="ok standby"; }
+    else if (!strcmp(line,"test yellow") || !strcmp(line,"test tag")) {
+      if(!bench) { beforeBench=cfg.tune; bench=true; }
+      testUntil=0;
+      setState(ST_STANDBY); cfg.tune.strength=0; Motor::setTune(cfg.tune);
+      pending=setState(!strcmp(line,"test tag") ? ST_TAG : ST_TRACK) ? "ok camera test strength=0 (not saved)" : "err camera init";
+    }
+    else if (!strcmp(line,"test flap")) {
+      if(!bench || state!=ST_TAG || Tags::info().action!=Tags::ACT_FLAP) pending="err show forward AprilTag during test tag first";
+      else { cfg.tune.strength=45; cfg.tune.freq=2.5f; testUntil=millis()+5000; pending="ok 5-second AprilTag motor test"; }
+    }
+    else if (!strcmp(line,"test end")) {
+      testUntil=0;
+      setState(ST_STANDBY);
+      if(bench) { cfg.tune=beforeBench; Motor::setTune(cfg.tune); bench=false; }
+      pending="ok test ended; tune restored";
+    }
+    else if (!strncmp(line,"yellowcolor ",12)) pending=handle(String(line));
+    else if (!strcmp(line,"save") && !bench) pending=handle("save");
     else if (!strcmp(line,"logs") || !strncmp(line,"logs ",5)) pending=Diag::read(used>4 ? strtoul(line+5,nullptr,10) : 0);
     else pending="err USB supports status, diag, logs, frame, standby";
     pending+='\n'; sent=0;
