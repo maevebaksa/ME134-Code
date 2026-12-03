@@ -92,5 +92,11 @@ static void loop() {
 #ifndef FLAPPER_FW_VERSION
 #define FLAPPER_FW_VERSION "unknown"
 #endif
-static String status() { return String(" ota=1 target=")+TARGET+" fw="+FLAPPER_FW_VERSION+" "+marker(); }
+static String status() {
+  String result=String(" ota=1 target=")+TARGET+" fw="+FLAPPER_FW_VERSION+" "+marker();
+#ifdef FLAPPER_PUBLIC_BUILD
+  result+=" flapper-public=1";
+#endif
+  return result;
+}
 }

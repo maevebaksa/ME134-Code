@@ -208,6 +208,21 @@ Settings → **Update app** fetches `origin/main`, requires an acknowledged stop
 when a fish is selected, and restarts through the launcher. Local edits/commits
 block updates. Dependencies refresh on restart. Firmware is not flashed.
 Existing pool geometry/calibration stays in `~/.config/flapper/pool.json`.
+
+Firmware updates first download a prebuilt OTA image from the GitHub release
+matching the app's firmware-source fingerprint. The updater checks SHA-256,
+size, chip, device target and public-build/version markers before upload. Verified
+images are cached under `~/.cache/flapper/firmware`, so all WROOM beacons can reuse
+one download. Progress shows downloading, cached firmware, uploading and restart.
+If a matching release is still building or cannot be downloaded, the updater
+explicitly falls back to the existing local PlatformIO build.
+
+GitHub Actions builds credential-free fish, WROOM-32E and XIAO C6 application
+images on firmware changes to main. These are OTA images, not factory-flash bundles.
+The existing OTA service saves the working Wi-Fi network before replacing the
+image, and OTA preserves NVS settings including beacon IDs and fish tuning.
+Public builds reject local `secrets.h`; local credential-bearing binaries are
+never used as release assets.
 Native connection/device settings are in `~/.config/flapper/native.json`.
 Browser-only settings are not automatically imported; reconnect and Find beacons
 once when migrating. Logs: `~/.local/state/flapper/controller.log`.

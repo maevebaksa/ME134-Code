@@ -1,6 +1,6 @@
 #pragma once
 #include <Arduino.h>
-#if __has_include("secrets.h")
+#if !defined(FLAPPER_PUBLIC_BUILD) && __has_include("secrets.h")
 #include "secrets.h"
 #endif
 

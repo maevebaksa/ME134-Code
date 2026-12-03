@@ -17,7 +17,7 @@
 #include "udp_transport.h"
 #include <esp_sleep.h>
 #include <esp_pm.h>
-#if __has_include("secrets.h")
+#if !defined(FLAPPER_PUBLIC_BUILD) && __has_include("secrets.h")
 #include "secrets.h"      // DEFAULT_WIFI_SSID / DEFAULT_WIFI_PASS (not committed; see secrets.example.h)
 #endif
 #include "settings.h"

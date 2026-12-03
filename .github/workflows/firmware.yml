@@ -1,0 +1,65 @@
+name: Prebuilt firmware
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'include/**'
+      - 'lib/**'
+      - 'platformio.ini'
+      - 'tools/stamp_firmware.py'
+      - 'tools/firmware_version.py'
+      - 'tools/package_firmware.py'
+      - '.github/workflows/firmware.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: public-firmware
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      FLAPPER_PUBLIC_BUILD: '1'
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Determine source version
+        id: version
+        shell: bash
+        run: |
+          test ! -e src/secrets.h
+          version=$(PYTHONPATH=tools python -c 'from firmware_version import firmware_version; print(firmware_version("."))')
+          echo "value=$version" >> "$GITHUB_OUTPUT"
+          if gh release view "firmware-$version" >/dev/null 2>&1; then
+            echo 'exists=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Test updater
+        run: python -m unittest discover -s tests -p 'test_deck_prebuilt.py'
+      - name: Install build tools
+        if: steps.version.outputs.exists != 'true'
+        run: python -m pip install platformio==6.2.0
+      - name: Build credential-free OTA images
+        if: steps.version.outputs.exists != 'true'
+        run: python -m platformio run -e xiao_esp32s3 -e esp32_wroom32e_beacon -e xiao_esp32c6_beacon -j 2
+      - name: Package and validate
+        if: steps.version.outputs.exists != 'true'
+        run: python tools/package_firmware.py
+      - name: Publish versioned firmware
+        if: steps.version.outputs.exists != 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+        run: >-
+          gh release create "firmware-$VERSION" dist/firmware/*
+          --target "$GITHUB_SHA" --title "Firmware $VERSION" --latest=false
+          --notes "Credential-free OTA application images built from $GITHUB_SHA. Existing Wi-Fi settings and beacon IDs are preserved by OTA."
