@@ -9,6 +9,9 @@ The fish firmware, Steam Deck controller and Android app expose four control mod
 | Yellow square | `yellow` | Camera slows/stops the tail according to square area |
 | BLE | `ble` | Camera off, scans beacons; motors stay stopped until a destination is selected |
 
+The native Deck app additionally offers **Reverse BLE** (`reverse_ble`) for
+stationary beacon-side RSSI measurement and independently calibrated XY estimates.
+
 `standby` / `stop` always cancels autonomous control and stops the tail. `beacon N`
 selects beacon 1–16 and starts experimental RSSI homing. `ble` cancels homing while
 keeping the scanner active. BLE selection and arrival threshold are not saved to
@@ -325,6 +328,31 @@ may finish in the background, but its result is discarded. No capture or fit sta
 This is distance-model calibration, not a surveyed XY fingerprint map.
 
 ## Added protocol
+
+### Reverse BLE (separate experimental mode)
+
+Update the Deck app, fish firmware and each participating beacon's firmware.
+Use **Beacons → Find** so the Deck knows each beacon's Wi-Fi address, then select
+**Drive → Reverse BLE**. This is a stationary positioning/measurement mode:
+the fish advertises its Wi-Fi MAC identity at +9 dBm and its motor remains stopped.
+It does not run forward BLE homing or fuse the two directions.
+
+The Deck polls beacon-side RSSI over Wi-Fi. Beacons scan only for the selected
+fish, with a six-second lease that expires if polling stops. Sleep and OTA stop
+the scanner. Beacon advertising and ordinary BLE mode remain compatible.
+Reverse BLE therefore requires working Wi-Fi to each beacon as well as the fish.
+
+In Reverse BLE, **Calibrate pool** uses the same five height-aware pool points,
+but saves `reverse_rssi1m` / `reverse_exponent` separately. Forward calibration
+is preserved. At least three reverse-calibrated, non-collinear anchors with fresh
+readings are required for the XY estimate. These are RSSI estimates, not a
+validated accuracy improvement; compare both modes at known positions.
+
+Protocol: fish command `reverse_ble`; beacon command `reverse <12-hex fish MAC>`
+starts/renews scanning and returns status, and `reverse off` stops it. Beacon
+status exposes `reverse_seen`, `reverse_rssi`, `reverse_age`, `reverse_packets`,
+and `reverse_fish`. The fish advertises a distinct `FSH` version-1 payload; forward
+anchor packets retain their existing `FIS` format. No credentials are advertised.
 
 | Command | Result |
 |---|---|

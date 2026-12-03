@@ -2,6 +2,7 @@
 #include "beacon_protocol.h"
 #include "rssi_filter.h"
 #include <NimBLEDevice.h>
+#include <WiFi.h>
 namespace {
 struct Reading { float rssi = 0; uint32_t at = 0; bool seen = false; RssiFilter filter; } readings[16];
 portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
@@ -36,9 +37,22 @@ bool Beacons::begin() {
   auto scan = NimBLEDevice::getScan();
   return scan->isScanning() || scan->start(0);
 }
+bool Beacons::beginReverse() {
+  if (!initialized) { NimBLEDevice::init("Flapper"); initialized=true; }
+  auto adv=NimBLEDevice::getAdvertising();
+  if (adv->isAdvertising()) return true;
+  uint8_t payload[12]={0xff,0xff,'F','S','H',1};
+  WiFi.macAddress(payload+6);
+  NimBLEDevice::setPower(9);
+  NimBLEAdvertisementData data; data.setFlags(0x06);
+  data.setManufacturerData(std::string((const char*)payload,sizeof payload));
+  adv->setAdvertisementData(data); adv->setMinInterval(80); adv->setMaxInterval(160);
+  return adv->start();
+}
 void Beacons::end() {
   if (initialized) {
     NimBLEDevice::getScan()->stop();
+    NimBLEDevice::getAdvertising()->stop();
     NimBLEDevice::deinit(true); // reclaim BLE heap before either camera mode starts
     initialized = false;
   }

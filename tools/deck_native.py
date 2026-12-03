@@ -23,6 +23,7 @@ from deck_native_core import DriveIntent, RobotLink, Telemetry, resize_beacons, 
 from deck_native_core import BEACON_POWER_LEVELS, beacon_status, set_beacon_power
 from deck_firmware import install_firmware
 from deck_updates import check_updates
+from deck_reverse_ble import reverse_readings, reverse_layout
 from fish_logs import collect as collect_fish_logs
 from deck_server import (DEFAULT_LAYOUT, PositionTracker, capture_calibration, discover,
                          exchange, fit_calibration, robot_address, update_controller, validate_layout,
@@ -301,7 +302,8 @@ class PoolMap(QWidget):
         p.drawRoundedRect(QRectF(ox, oy, width*scale, height*scale), 16, 16)
         for anchor in layout['beacons']:
             x, y = ox+anchor['x']*scale, oy+anchor['y']*scale
-            live = self.app.mode == 'ble' and self.app.telemetry.beacon(anchor['id']) is not None
+            telemetry=self.app.reverse_telemetry if self.app.mode=='reverse_ble' else self.app.telemetry
+            live = self.app.mode in ('ble','reverse_ble') and telemetry.beacon(anchor['id']) is not None
             p.setBrush(QColor('#98cbff' if live else '#52616d')); p.setPen(Qt.NoPen)
             p.drawEllipse(QPointF(x, y), 15, 15)
             p.setPen(QColor('#001d32' if live else '#ffffff'))
@@ -420,6 +422,7 @@ class Flapper(QWidget):
             try: self.gamepad = Gamepad(self.prefs.get('controller_guid',''))
             except Exception as exc: self.input_error = str(exc)
         self.beacon_addresses = self.prefs.get('beacons', {})
+        self.reverse_telemetry=Telemetry(); self.reverse_busy=False; self.reverse_at=0; self.reverse_generation=0; self.reverse_errors={}
         self.build()
         self.power_timer=QTimer(self); self.power_timer.setSingleShot(True); self.power_timer.timeout.connect(self.send_auto_power)
         self.strength.valueChanged.connect(lambda _:self.power_timer.start(200))
@@ -472,7 +475,7 @@ class Flapper(QWidget):
     def build_drive(self):
         page = QWidget(); layout = QVBoxLayout(page); layout.setContentsMargins(0, 0, 0, 0); layout.setSpacing(16)
         modes = QHBoxLayout(); self.mode_buttons = {}
-        for name, command in [('Manual','manual'),('AprilTag','tag'),('Yellow','yellow'),('BLE','ble')]:
+        for name, command in [('Manual','manual'),('AprilTag','tag'),('Yellow','yellow'),('BLE','ble'),('Reverse BLE','reverse_ble')]:
             b = button(name, lambda c=command: self.set_mode(c)); b.setCheckable(True)
             self.mode_buttons[command] = b; modes.addWidget(b)
         layout.addLayout(modes)
@@ -495,6 +498,12 @@ class Flapper(QWidget):
         self.go = button('Swim to beacon', self.go_beacon, 'primary')
         box.addWidget(self.target); box.addWidget(self.go)
         self.state_label = label('Motion —', 'heading'); box.addWidget(self.state_label)
+        self.drive_control_widgets=controls.findChildren(QWidget)
+        self.reverse_controls=QWidget(); reverse_box=QVBoxLayout(self.reverse_controls); reverse_box.setContentsMargins(0,0,0,0)
+        reverse_box.addWidget(label('Fish → beacons','heading'))
+        self.reverse_summary=label('','muted'); self.reverse_summary.setWordWrap(True); reverse_box.addWidget(self.reverse_summary)
+        reverse_box.addWidget(button('Calibrate pool',self.pool_calibration_dialog))
+        reverse_box.addWidget(button('Find beacons',self.find_beacons)); box.insertWidget(0,self.reverse_controls)
         content.addWidget(controls, 2)
         visual, box = card(); self.visual = QStackedWidget()
         self.steering_modes = {}
@@ -581,16 +590,18 @@ class Flapper(QWidget):
 
     def show_mode(self):
         for command, b in self.mode_buttons.items(): b.setChecked(command == self.mode)
+        for widget in self.drive_control_widgets: widget.setVisible(self.mode!='reverse_ble' or widget is self.state_label)
+        self.reverse_controls.setVisible(self.mode=='reverse_ble')
         manual = self.mode == 'manual'
         self.swim.setVisible(manual); self.target.setVisible(self.mode == 'ble'); self.go.setVisible(self.mode == 'ble')
-        self.visual.setCurrentIndex(0 if manual else 2 if self.mode == 'ble' else 1)
+        self.visual.setCurrentIndex(0 if manual else 2 if self.mode in ('ble','reverse_ble') else 1)
         for b in self.steering_modes.values(): b.setVisible(manual)
         self.steering_label.setVisible(manual)
         self.power_label.setVisible(manual)
         for b in self.power_modes.values(): b.setVisible(manual)
         camera=self.mode in ('tag','yellow')
         self.camera_settings_button.setVisible(camera); self.detection_button.setVisible(camera); self.vision_info.setVisible(camera)
-        self.drive_position_label.setVisible(self.mode == 'ble')
+        self.drive_position_label.setVisible(self.mode in ('ble','reverse_ble'))
 
     def set_page(self, page, initial=False):
         if not initial:
@@ -625,9 +636,11 @@ class Flapper(QWidget):
         if kind in ('status', 'connect'):
             self.connected = True; self.telemetry.update(reply)
             for mode,b in self.steering_modes.items(): b.setChecked(mode==self.telemetry.fields.get('mode','time'))
-            self.mode = self.telemetry.fields.get('control', 'manual'); self.show_mode()
+            new_mode=self.telemetry.fields.get('control', 'manual')
+            if new_mode!=self.mode: self.reset_reverse()
+            self.mode = new_mode; self.show_mode()
             self.state_label.setText(self.telemetry.motion())
-            self.position = self.tracker.update(self.layout_data, self.telemetry.readings)
+            if self.mode!='reverse_ble': self.position = self.tracker.update(self.layout_data, self.telemetry.readings)
             f=self.telemetry.fields
             self.vision_info.setText((f"Tags: {f.get('tags','none')} · {f.get('det','—')}" if self.mode=='tag'
                                      else f"Area {f.get('area','—')} · {f.get('fps','—')} fps"))
@@ -647,6 +660,9 @@ class Flapper(QWidget):
 
     def set_mode(self, mode):
         if not self.connected or self.updating: self.message('Connect the fish first'); return
+        if mode=='reverse_ble' and self.telemetry.fields.get('reverse_ble')!='1':
+            self.message('Update fish firmware for Reverse BLE'); return
+        self.reset_reverse()
         self.camera_generation+=1; self.camera_retry_at=0; self.camera_failures=0
         self.intent.reset(); self.swim_held = False; self.mode = mode; self.show_mode()
         command=f'{mode} {self.strength.value()} {self.frequency.value()/10:.1f}' if mode in ('tag','yellow','ble') else mode
@@ -659,6 +675,7 @@ class Flapper(QWidget):
     def stop(self):
         for panel in list(reversed(self.overlays)): panel.reject()
         self.camera_generation+=1
+        self.reset_reverse()
         self.intent.reset(); self.swim_held = False; self.touch = (0.,0.,False)
         self.link.command('standby', 'stop'); self.mode = 'manual'; self.show_mode()
 
@@ -671,10 +688,36 @@ class Flapper(QWidget):
     def go_beacon(self):
         if self.connected and not self.updating: self.link.command(f'beacon {self.target.currentData()}')
 
+    def reset_reverse(self):
+        self.reverse_generation+=1; self.reverse_telemetry=Telemetry(); self.reverse_errors={}
+        self.tracker=PositionTracker(); self.position=None
+
+    def poll_reverse(self):
+        generation=self.reverse_generation; fish_mac=self.telemetry.fields.get('fish_mac','')
+        addresses={str(a['id']):dict(self.beacon_addresses.get(str(a['id']),{})) for a in self.layout_data['beacons']}
+        self.reverse_busy=True; self.reverse_at=time.monotonic()
+        def done(result,error):
+            self.reverse_busy=False
+            if generation!=self.reverse_generation or self.mode!='reverse_ble' or self.calibrating: return
+            if error:
+                self.position={'valid':False,'reason':error}; return
+            readings,self.reverse_errors=result
+            text='state=reverse_ble control=ble beacons='+','.join(f'{i}:{r}:{age}' for i,(r,age) in readings.items())
+            self.reverse_telemetry.update(text)
+            layout=reverse_layout(self.layout_data)
+            self.position=self.tracker.update(layout,readings)
+            if len(layout['beacons'])<3: self.position={'valid':False,'reason':'Calibrate Reverse BLE · need 3 calibrated beacons'}
+            if self.reverse_errors and not readings:
+                identity=next(iter(self.reverse_errors)); self.position={'valid':False,'reason':f'Beacon {identity}: {self.reverse_errors[identity]}'}
+        self.task(lambda:reverse_readings(addresses,fish_mac),done)
+
     def tick(self):
         now = time.monotonic()
         online = self.connected and now-self.telemetry.received < 2.5
-        if not online or self.mode != 'ble': self.position = None
+        if not online or self.mode not in ('ble','reverse_ble'): self.position = None
+        if online and self.mode=='reverse_ble' and not self.reverse_busy and not self.calibrating and now-self.reverse_at>=1:
+            self.poll_reverse()
+        if self.mode=='reverse_ble' and self.position and self.position.get('valid') and now-self.reverse_telemetry.received>=2.5: self.position=None
         self.connection.setText('Online' if online else 'Offline')
         self.state_label.setText(self.telemetry.motion() if online else 'Motion —')
         x, y, buttons, attached = self.gamepad.sample() if self.gamepad else (0.,0.,set(),False)
@@ -688,7 +731,7 @@ class Flapper(QWidget):
                 if direction in presses: self.navigate(direction)
             if 'lb' in presses and not dialog: self.set_page((self.page+1)%3)
             if 'rb' in presses and not dialog and self.page == 0:
-                modes = ['manual','tag','yellow','ble']; self.set_mode(modes[(modes.index(self.mode)+1)%4])
+                modes = ['manual','tag','yellow','ble','reverse_ble']; self.set_mode(modes[(modes.index(self.mode)+1)%len(modes)])
             if 'a' in presses and QApplication.focusWidget() is not self.swim:
                 focus = QApplication.focusWidget()
                 if isinstance(focus, QPushButton): focus.click()
@@ -708,10 +751,10 @@ class Flapper(QWidget):
         if command and (command == 'standby' or now-self.last_move > .12):
             self.link.movement(command); self.last_move = now
         self.render_beacons(); self.pool_map.update(); self.drive_map.update()
-        if self.position and self.position.get('valid') and online and self.mode == 'ble':
+        if self.position and self.position.get('valid') and online and self.mode in ('ble','reverse_ble'):
             position_text=f"RSSI estimate · X {self.position['x']:.2f} · Y {self.position['y']:.2f} m"
         elif not online: position_text='Position unavailable · Fish offline'
-        elif self.mode != 'ble': position_text='Position unavailable · Scan off'
+        elif self.mode not in ('ble','reverse_ble'): position_text='Position unavailable · Scan off'
         else: position_text=(self.position or {}).get('reason','Collecting samples')
         self.position_label.setText(position_text)
         self.drive_position_label.setText(position_text)
@@ -754,6 +797,11 @@ class Flapper(QWidget):
 
     def navigate(self, direction):
         focus = QApplication.focusWidget()
+        if not self.overlays and direction in ('left','right'):
+            for controls in (self.nav,list(self.mode_buttons.values())):
+                if focus in controls:
+                    index=max(0,min(len(controls)-1,controls.index(focus)+(1 if direction=='right' else -1)))
+                    controls[index].setFocus(); return
         # Horizontal D-pad adjusts focused values; vertical D-pad moves focus.
         if direction in ('left','right') and isinstance(focus, (QSlider,QSpinBox,QDoubleSpinBox)):
             key = Qt.Key_Left if direction == 'left' else Qt.Key_Right
@@ -796,20 +844,29 @@ class Flapper(QWidget):
 
     def render_beacons(self):
         anchors = self.layout_data['beacons']; total = len(anchors)
-        count = sum(self.telemetry.beacon(a['id']) is not None for a in anchors)
-        self.visibility.setText(f'{count} / {total} visible' if self.mode == 'ble' else 'Scan off')
-        self.scan_button.setEnabled(self.mode != 'ble')
+        telemetry=self.reverse_telemetry if self.mode=='reverse_ble' else self.telemetry
+        scanning=self.mode in ('ble','reverse_ble')
+        count = sum(telemetry.beacon(a['id']) is not None for a in anchors)
+        self.visibility.setText(f'{count} / {total} '+('hear fish' if self.mode=='reverse_ble' else 'visible') if scanning else 'Scan off')
+        if self.mode=='reverse_ble':
+            lines=[f'{count} / {total} hear fish']
+            for a in anchors[:6]:
+                reading=telemetry.beacon_display(a['id'])
+                lines.append(f"{a['id']}   "+(f'{reading[0]:.0f} dBm' if reading else '—'))
+            if total>6: lines.append('More in Beacons')
+            self.reverse_summary.setText('\n'.join(lines))
+        self.scan_button.setEnabled(not scanning)
         for index,(group,name,bar,value) in enumerate(self.beacon_rows):
             n = self.beacon_page*6+index; group.setVisible(n < total)
             if n >= total: continue
             identity = anchors[n]['id']; name.setText(str(identity))
-            displayed = self.telemetry.beacon_display(identity) if self.mode == 'ble' else None
+            displayed = telemetry.beacon_display(identity) if scanning else None
             rssi,stale = displayed if displayed else (None,False)
             bar.setValue(round(max(0,min(100,(rssi+100)*100/70))) if rssi is not None else 0)
             bar.setEnabled(not stale)
             value.setText(f'{rssi:.0f} dBm' if rssi is not None else '—')
             dot=group.findChild(QFrame,'rssiDot')
-            state='off' if self.mode!='ble' else 'lost' if rssi is None else 'held' if stale else 'fresh'
+            state='off' if not scanning else 'lost' if rssi is None else 'held' if stale else 'fresh'
             color={'fresh':'#81c995','held':'#fdd663','lost':'#f28b82','off':'#687783'}[state]
             dot.setStyleSheet(f'background: {color}; border-radius: 6px;')
             dot.setAccessibleName({'fresh':'Fresh signal','held':'Last received signal','lost':'Signal lost','off':'Scan off'}[state])
@@ -1042,10 +1099,13 @@ class Flapper(QWidget):
         self.task(run,done)
 
     def pool_calibration_dialog(self):
-        if not self.connected or self.mode != 'ble': self.message('Select BLE and connect before calibrating'); return
+        if not self.connected or self.mode not in ('ble','reverse_ble'): self.message('Select a BLE mode and connect before calibrating'); return
+        reverse=self.mode=='reverse_ble'; command='reverse_ble' if reverse else 'ble'
+        fish_mac=self.telemetry.fields.get('fish_mac','')
+        addresses={str(a['id']):dict(self.beacon_addresses.get(str(a['id']),{})) for a in self.layout_data['beacons']}
         layout=validate_layout(self.layout_data); points=calibration_positions(layout); captures={}
-        self.link.command('ble','mode:ble'); self.calibrating=True
-        d,box=self.dialog('Calibrate pool'); cancel=threading.Event()
+        self.link.command(command,'mode:'+command); self.calibrating=True
+        d,box=self.dialog('Calibrate Reverse BLE' if reverse else 'Calibrate pool'); cancel=threading.Event()
         choice=InlineChoice(self)
         for i,p in enumerate(points): choice.addItem(f"Point {i+1} · X {p['x']:.2f} · Y {p['y']:.2f} m",i)
         box.addWidget(choice)
@@ -1070,8 +1130,9 @@ class Flapper(QWidget):
             status.setText('Hold fish still…')
             def run():
                 if cancel.is_set(): raise ValueError('Capture cancelled')
-                if not exchange(*endpoint,'ble',timeout=2).startswith('ok'): raise ValueError('Fish did not confirm scan-only mode')
-                return capture_calibrations(*endpoint,[a['id'] for a in layout['beacons']],cancel)
+                if not exchange(*endpoint,command,timeout=2).startswith('ok'): raise ValueError('Fish did not confirm calibration mode')
+                read=(lambda:reverse_readings(addresses,fish_mac)[0]) if reverse else None
+                return capture_calibrations(*endpoint,[a['id'] for a in layout['beacons']],cancel,read=read)
             def done(result,error):
                 if d.closed: return
                 capture.setEnabled(True); choice.setEnabled(True)
@@ -1091,13 +1152,15 @@ class Flapper(QWidget):
             if not fits: return
             for anchor in self.layout_data['beacons']:
                 if anchor['id'] in fits:
-                    fit=fits[anchor['id']]; anchor.update(rssi1m=fit['rssi1m'],exponent=fit['exponent'])
+                    fit=fits[anchor['id']]; prefix='reverse_' if reverse else ''
+                    anchor.update({prefix+'rssi1m':fit['rssi1m'],prefix+'exponent':fit['exponent']})
             self.save_layout(); self.message(f'Calibrated {len(fits)} beacons'); d.accept()
         capture.clicked.connect(take); save_button.clicked.connect(save); box.addLayout(row(capture,save_button))
         def closed(_): cancel.set(); self.calibrating=False
         d.finished.connect(closed); d.open()
 
     def calibration_dialog(self,identity):
+        if self.mode=='reverse_ble': self.pool_calibration_dialog(); return
         if not self.connected or self.mode != 'ble': self.message('Select BLE and connect before calibrating'); return
         self.link.command('ble','mode:ble'); self.calibrating = True
         d,box = self.dialog(f'Calibrate beacon {identity}')

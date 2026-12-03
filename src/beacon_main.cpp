@@ -9,6 +9,7 @@
 #include "networks.h"
 #include "beacon_identify.h"
 #include "beacon_sleep.h"
+#include "reverse_ble.h"
 #include "ota_service.h"
 #ifndef BEACON_LED_PIN
 #define BEACON_LED_PIN -1
@@ -77,18 +78,27 @@ static String status() {
     " mac=" + WiFi.macAddress() +
     " identifying=" + String(identification.active ? 1 : 0) + " led_pin=" + String(BEACON_LED_PIN) +
     " tx_actual=" + String(NimBLEDevice::getPower(NimBLETxPowerType::Advertise)) +
-    " ip=" + WiFi.localIP().toString() + " rssi=" + String(WiFi.RSSI()) + Ota::status();
+    " ip=" + WiFi.localIP().toString() + " rssi=" + String(WiFi.RSSI()) + ReverseBle::status() + Ota::status();
 }
 static String beaconControl(const String &command) {
   if (command == "ota") {
+    ReverseBle::stop();
     sleepWanted=false; sleepPending=false; sleeping=false; NimBLEDevice::getAdvertising()->stop();
     String reply=Ota::begin(cfg);
     if (!Ota::active) advertise();
     return reply;
   }
   if (Ota::active && command!="status") return "err firmware upload active";
+  if (command.startsWith("reverse ")) {
+    String identity=command.substring(8);
+    if (identity=="off") { ReverseBle::stop(); return status(); }
+    if (sleeping) return "err wake beacon first";
+    if (!ReverseBle::start(identity)) return "err reverse scan failed or invalid fish MAC";
+    return status();
+  }
   if (command == "identify") return identify();
   if (command == "sleep") {
+    ReverseBle::stop();
     sleeping = true; NimBLEDevice::getAdvertising()->stop();
     identification.active = false; ledService();
     sleepWanted = true; sleepMagic = RTC_MAGIC; sleepPending = true; sleepAt = millis() + 350;
@@ -248,6 +258,7 @@ void setup() {
   attemptAt = millis() - 15000;
 }
 void loop() {
+  ReverseBle::loop();
   const bool wasOta=Ota::active; Ota::loop();
   if (wasOta && !Ota::active) advertise();
   serialService();
@@ -282,7 +293,7 @@ void loop() {
   if (size) {
     char buf[64]; int n = udp.read(buf, sizeof(buf) - 1); buf[max(n, 0)] = 0;
     String command(buf); command.trim();
-    if (command == "status" || command == "discover" || command == "identify" || command == "sleep" || command == "wake" || command == "ota") {
+    if (command == "status" || command == "discover" || command == "identify" || command == "sleep" || command == "wake" || command == "ota" || command.startsWith("reverse ")) {
       String s = beaconControl(command);
       udp.beginPacket(udp.remoteIP(), udp.remotePort()); udp.print(s); udp.endPacket();
     }

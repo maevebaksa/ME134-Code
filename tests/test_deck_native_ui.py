@@ -29,6 +29,25 @@ class FakePad:
 
 
 class NativeUITests(unittest.TestCase):
+    def test_reverse_mode_is_separate_and_does_not_send_motion(self):
+        w=self.w
+        w.set_mode('reverse_ble')
+        self.assertNotIn('reverse_ble',w.link.calls)
+        w.telemetry.fields['reverse_ble']='1'; w.set_mode('reverse_ble')
+        self.assertEqual(w.link.calls[-1],'reverse_ble')
+        self.assertFalse(w.go.isVisible()); self.assertFalse(w.strength.isVisible())
+        w.reverse_busy=True
+        w.on_robot('status','state=reverse_ble control=reverse_ble reverse_ble=1 fish_mac=AA:BB:CC:DD:EE:FF motion=stopped','')
+        w.task=lambda run,done:done(run(),'')
+        w.beacon_addresses={'1':{'ip':'192.168.8.10'}}
+        with patch('deck_native.reverse_readings',return_value=({1:(-65,0)},{})):
+            w.poll_reverse()
+        w.reverse_at=__import__('time').monotonic(); w.tick()
+        self.assertEqual(w.visibility.text(),'1 / 5 hear fish')
+        self.assertIn('Calibrate Reverse BLE',w.position_label.text())
+        self.assertNotIn('drive', ' '.join(w.link.calls))
+        w.set_mode('ble'); self.assertFalse(w.reverse_telemetry.readings)
+
     def test_individual_and_fish_heights_persist(self):
         w=self.w; w.pool_dialog(); panel=w.overlays[-1]
         panel.findChild(QDoubleSpinBox,'fishHeight').setValue(.3)
@@ -41,8 +60,11 @@ class NativeUITests(unittest.TestCase):
         self.assertEqual(data['fish_z'],.3); self.assertEqual(data['beacons'][0]['z'],.6)
         self.assertEqual(data['beacons'][1]['z'],0)
 
-    def test_pool_calibration_captures_all_and_saves(self):
-        w=self.w; w.mode='ble'; points=calibration_positions(w.layout_data); results=[]
+    def test_reverse_calibration_preserves_forward_values(self):
+        self.test_pool_calibration_captures_all_and_saves(reverse=True)
+
+    def test_pool_calibration_captures_all_and_saves(self,reverse=False):
+        w=self.w; w.mode='reverse_ble' if reverse else 'ble'; points=calibration_positions(w.layout_data); results=[]
         for point in points:
             readings={}
             for anchor in w.layout_data['beacons']:
@@ -59,7 +81,9 @@ class NativeUITests(unittest.TestCase):
         self.assertFalse(w.calibrating)
         data=json.loads((Path(self.temp.name)/'pool.json').read_text())
         for anchor in data['beacons']:
-            self.assertAlmostEqual(anchor['rssi1m'],-62); self.assertAlmostEqual(anchor['exponent'],2.2)
+            prefix='reverse_' if reverse else ''
+            self.assertAlmostEqual(anchor[prefix+'rssi1m'],-62); self.assertAlmostEqual(anchor[prefix+'exponent'],2.2)
+            if reverse: self.assertEqual(anchor['rssi1m'],-59)
 
     def test_position_or_rejection_reason_appears_on_both_pages(self):
         w=self.w

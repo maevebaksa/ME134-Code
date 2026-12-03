@@ -47,6 +47,9 @@ def validate_layout(data):
                         "z": finite(item.get('z', 0), 0, 1000),
                         "rssi1m": finite(item.get("rssi1m", -59), -120, -10),
                         "exponent": finite(item.get("exponent", 2), 1, 6)})
+        if 'reverse_rssi1m' in item and 'reverse_exponent' in item:
+            anchors[-1].update(reverse_rssi1m=finite(item['reverse_rssi1m'],-120,-10),
+                               reverse_exponent=finite(item['reverse_exponent'],1,6))
     return {"width": width, "height": height, "fish_z": fish_z, "beacons": anchors}
 
 
@@ -191,7 +194,7 @@ def fit_pool_calibration(layout, captures):
     return fitted, errors
 
 
-def capture_calibrations(ip, port, identities, cancel=None):
+def capture_calibrations(ip, port, identities, cancel=None, read=None):
     values = {identity: [] for identity in identities}
     observed_at = {identity: -math.inf for identity in values}
     def pause(seconds):
@@ -201,7 +204,7 @@ def capture_calibrations(ip, port, identities, cancel=None):
     pause(2)
     for _ in range(24):
         try:
-            readings = parse_readings(exchange(ip, port, "beacons"))
+            readings = read() if read else parse_readings(exchange(ip, port, "beacons"))
             now = time.monotonic()
             for identity in values:
                 reading = readings.get(identity)

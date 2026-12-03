@@ -79,8 +79,8 @@ static const char *resetName() {
 #define LOG(...)
 #endif
 
-enum State : uint8_t { ST_STANDBY, ST_FLAP, ST_SLEEP, ST_TRACK, ST_TAG, ST_BEACON };
-static const char *const STATE_NAME[] = {"standby", "flap", "sleep", "track", "tag", "beacon"};
+enum State : uint8_t { ST_STANDBY, ST_FLAP, ST_SLEEP, ST_TRACK, ST_TAG, ST_BEACON, ST_REVERSE_BLE };
+static const char *const STATE_NAME[] = {"standby", "flap", "sleep", "track", "tag", "beacon", "reverse_ble"};
 
 static const uint32_t RTC_MAGIC       = 0xF1A9BEF0; // Tune now includes trim/reverse
 static const uint32_t CONNECT_MS      = 15000;   // cold-boot connect timeout before opening the portal
@@ -331,7 +331,7 @@ static bool setState(State s) {
   if (s == state) return true;
   Diag::event("mode %d -> %d",int(state),int(s));
   if (state == ST_FLAP) Motor::flapStop();
-  if (state == ST_BEACON) { Motor::flapStop(); Beacons::end(); homingStatus = "idle"; }
+  if (state == ST_BEACON || state == ST_REVERSE_BLE) { Motor::flapStop(); Beacons::end(); homingStatus = "idle"; }
   if (camMode(state)) leaveCam(state);
   if (s == ST_BEACON) {
     if (!Beacons::begin()) { state = ST_STANDBY; return false; }
@@ -339,6 +339,10 @@ static bool setState(State s) {
     homingStatus = "waiting";
   }
   if (s == ST_FLAP) Motor::flapStart(cfg.tune);
+  if (s == ST_REVERSE_BLE) {
+    Motor::flapStop(); targetBeacon=0; homingStatus="idle";
+    if (!Beacons::beginReverse()) { Beacons::end(); state=ST_STANDBY; return false; }
+  }
   if (camMode(s) && !enterCam(s)) { Diag::event("camera start failed mode=%d",int(s)); state = ST_STANDBY; return false; }
   cameraAt = millis();
   state = s;
@@ -380,7 +384,8 @@ static String statusLine() {
   s += String(" motion=") + Motor::intendedMotion();
   s += " boot_id=" + String(bootId,HEX) + " reset=" + resetName() + " boot_button=ignored";
   s += " trim=" + String(cfg.tune.trim) + " reverse=" + String(cfg.tune.reverse ? 1 : 0);
-  s += String(" control=") + (state == ST_TRACK ? "yellow" : state == ST_TAG ? "tag" : state == ST_BEACON ? "ble" : "manual");
+  s += String(" control=") + (state == ST_TRACK ? "yellow" : state == ST_TAG ? "tag" : state == ST_BEACON ? "ble" : state == ST_REVERSE_BLE ? "reverse_ble" : "manual");
+  s += " reverse_ble=1 fish_mac=" + WiFi.macAddress();
   s += " target=" + String(targetBeacon) + " homing=" + homingStatus + " arrival=" + String(arrivalRssi, 1);
   s += " " + Beacons::status();
   s += " heap=" + String(ESP.getFreeHeap() / 1024) + "k/" + String(ESP.getMaxAllocHeap() / 1024) + "k psram=" +
@@ -481,6 +486,7 @@ static String handle(String s) {
     if (!Beacons::begin()) return "err BLE scan failed";
     return Beacons::status();
   }
+  if (cmd == "reverse_ble") return setState(ST_REVERSE_BLE) ? "ok reverse BLE" : "err reverse BLE advertising failed";
   if (cmd == "ble") {
     if (state == ST_BEACON) {
       Motor::flapStop(); targetBeacon = 0; havePrevious = false; arrived = false; closeAt = 0;
