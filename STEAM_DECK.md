@@ -348,8 +348,10 @@ range from −12 to +9 dBm in 3 dB steps, persist on the beacon, and are verifie
 after applying. Recalibrate that beacon after each power change.
 
 RSSI rows hold the last reading for up to 10 seconds through missed packets.
-After 1.5 seconds without a fresh sample, the row marks it **stale**. This display
-hold does not change the fresh-beacon count, position estimation, or motor safety.
+A dot beside the RSSI number is green for fresh samples, yellow after 1.5 seconds
+without a fresh sample, and red when the reading expires. Scan-off dots are gray.
+This display hold does not change the fresh-beacon count, position estimation,
+or motor safety.
 
 Each board needs one USB flash of this version before Wi-Fi updates are available.
 After that, use **Settings → Update fish firmware** or **Beacons → select a beacon →

@@ -464,7 +464,8 @@ class Flapper(QWidget):
             name.clicked.connect(lambda _=False,b=name:self.beacon_dialog(int(b.text())))
             signal = QProgressBar(); signal.setRange(0, 100); signal.setTextVisible(False)
             value = label('—', 'muted'); value.setMinimumWidth(100); value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            line.addWidget(name); line.addWidget(signal, 1); line.addWidget(value)
+            dot=QFrame(); dot.setObjectName('rssiDot'); dot.setFixedSize(12,12)
+            line.addWidget(name); line.addWidget(signal, 1); line.addWidget(dot); line.addWidget(value)
             box.addWidget(group); self.beacon_rows.append((group, name, signal, value))
         box.addStretch()
         self.previous_page = button('‹', lambda: self.change_beacon_page(-1)); self.next_page = button('›', lambda: self.change_beacon_page(1))
@@ -709,7 +710,12 @@ class Flapper(QWidget):
             rssi,stale = displayed if displayed else (None,False)
             bar.setValue(round(max(0,min(100,(rssi+100)*100/70))) if rssi is not None else 0)
             bar.setEnabled(not stale)
-            value.setText((f'{rssi:.0f} dBm'+(' · stale' if stale else '')) if rssi is not None else '—')
+            value.setText(f'{rssi:.0f} dBm' if rssi is not None else '—')
+            dot=group.findChild(QFrame,'rssiDot')
+            state='off' if self.mode!='ble' else 'lost' if rssi is None else 'held' if stale else 'fresh'
+            color={'fresh':'#81c995','held':'#fdd663','lost':'#f28b82','off':'#687783'}[state]
+            dot.setStyleSheet(f'background: {color}; border-radius: 6px;')
+            dot.setAccessibleName({'fresh':'Fresh signal','held':'Last received signal','lost':'Signal lost','off':'Scan off'}[state])
         pages = math.ceil(total/6)
         self.pager.setText(f'{self.beacon_page+1} / {pages}')
         for w in (self.pager,self.previous_page,self.next_page): w.setVisible(pages > 1)

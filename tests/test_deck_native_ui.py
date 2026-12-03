@@ -81,6 +81,21 @@ class NativeUITests(unittest.TestCase):
         w.active=True; w.set_page(2); before=len(w.link.calls); w.tick()
         self.assertEqual(len(w.link.calls),before)
 
+    def test_rssi_dot_changes_without_changing_held_number(self):
+        from PySide6.QtWidgets import QFrame
+        w=self.w; w.set_page(1)
+        w.on_robot('status','state=beacon control=ble beacons=1:-48:0',''); w.render_beacons()
+        group,_,_,value=w.beacon_rows[0]; dot=group.findChild(QFrame,'rssiDot')
+        self.assertEqual(dot.accessibleName(),'Fresh signal')
+        rssi,seen=w.telemetry.display_readings[1]
+        w.on_robot('status','state=beacon control=ble beacons=','')
+        w.telemetry.display_readings[1]=(rssi,seen-3); w.render_beacons()
+        self.assertEqual(value.text(),'-48 dBm')
+        self.assertEqual(dot.accessibleName(),'Last received signal')
+        w.telemetry.display_readings[1]=(rssi,seen-11); w.render_beacons()
+        self.assertEqual(dot.accessibleName(),'Signal lost')
+        self.assertEqual(value.text(),'—')
+
     def test_live_motion_and_stale_indicator(self):
         w=self.w
         w.on_robot('status','state=tag control=tag motion=left action=right bias=0','')
