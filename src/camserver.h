@@ -17,5 +17,6 @@ void stop();
 bool running();
 void publish(const uint8_t *jpg, size_t len);         // hand over the newest JPEG frame (copied)
 int viewers();                                        // open /stream connections (skip encoding when 0)
+String debugFrame();                                  // bounded base64 snapshot for USB diagnostics
 
 }

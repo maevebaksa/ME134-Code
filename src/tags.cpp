@@ -74,6 +74,20 @@ void detectorTask(void *) {
   td->debug = 0;
   td->qtp.min_white_black_diff = 4;                    // tolerant of low contrast (default 5)
 
+  // Test the decoder independently of optics, screen reflections and mounting orientation.
+  image_u8_t *code=apriltag_to_image(tf,0), *test=image_u8_create(160,160);
+  if (code && test) {
+    memset(test->buf,255,test->stride*test->height);
+    for (int y=0;y<code->height*8;y++) for (int x=0;x<code->width*8;x++)
+      if (x+32<160 && y+32<160) test->buf[(y+32)*test->stride+x+32]=code->buf[(y/8)*code->stride+x/8];
+    td->quad_decimate=2;
+    zarray_t *found=apriltag_detector_detect(td,test); bool passed=false;
+    if (found) { for (int i=0;i<zarray_size(found);i++) { apriltag_detection_t *tag; zarray_get(found,i,&tag); passed|=tag->id==0; } apriltag_detections_destroy(found); }
+    Diag::event("tag decoder selftest=%s family=36h11",passed ? "pass" : "FAIL");
+  } else Diag::event("tag selftest allocation failed");
+  if (code) image_u8_destroy(code);
+  if (test) image_u8_destroy(test);
+
   int action = Tags::ACT_STOP;
   uint32_t lastActionTag = 0, fpsT = millis();
   int dets = 0;
@@ -96,11 +110,11 @@ void detectorTask(void *) {
     uint32_t t0 = millis();
     zarray_t *d = apriltag_detector_detect(td, &im);
     uint32_t dt = millis() - t0;
-    DIAG_EVERY(10000,"tag detect_ms=%lu stack=%u",(unsigned long)dt,(unsigned)uxTaskGetStackHighWaterMark(nullptr));
     if (!d) { Diag::event("tag detector returned null"); workBusy=false; if (actionCb) actionCb(Tags::ACT_STOP); continue; }
 
     Tags::Info out;
     int n = zarray_size(d);
+    DIAG_EVERY(10000,"tag detect_ms=%lu count=%d stack=%u",(unsigned long)dt,n,(unsigned)uxTaskGetStackHighWaterMark(nullptr));
     int bestAct = -1;
     float bestArea = 0;
     bool stopSeen = false;

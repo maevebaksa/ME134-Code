@@ -1,6 +1,7 @@
 #include "camserver.h"
 #include "diagnostics.h"
 #include <esp_http_server.h>
+#include <mbedtls/base64.h>
 
 #if FLAPPER_LOG
 #define LOG(...) Serial.printf(__VA_ARGS__)
@@ -258,6 +259,23 @@ void CamServer::stop() {
 }
 
 bool CamServer::running() { return up; }
+String CamServer::debugFrame() {
+  if (!up || !mtx) return "err camera off";
+  uint8_t *copy=(uint8_t *)ps_malloc(32768); size_t len=0;
+  if (!copy) return "err snapshot memory";
+  if (xSemaphoreTake(mtx,pdMS_TO_TICKS(50))) {
+    if (jpgLen && jpgLen<=32768 && millis()-frameAt<2500) { len=jpgLen; memcpy(copy,jpg,len); }
+    xSemaphoreGive(mtx);
+  }
+  if (!len) { free(copy); return "err no recent snapshot under 32 KB; open preview"; }
+  size_t capacity=4*((len+2)/3)+1,written=0;
+  auto encoded=(unsigned char *)ps_malloc(capacity);
+  if (!encoded) { free(copy); return "err snapshot memory"; }
+  int result=mbedtls_base64_encode(encoded,capacity,&written,copy,len); free(copy);
+  String reply="err snapshot encoding";
+  if (!result) { encoded[written]=0; reply="frame "; reply+=(const char *)encoded; }
+  free(encoded); return reply;
+}
 int CamServer::viewers() { return nViewers + ((lastCaptureMs && (millis() - lastCaptureMs) < 2500) ? 1 : 0); }
 
 void CamServer::publish(const uint8_t *data, size_t len) {

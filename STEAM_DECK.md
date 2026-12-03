@@ -402,6 +402,12 @@ the current boot. No Wi-Fi passwords or raw command payloads are stored in this 
 Over USB serial at 115200 baud, `diag`, `logs <cursor>`, and `status` provide the
 same diagnostic information. `standby` stops the fish; other control commands
 remain on UDP. USB reads require a monitor that asserts DTR.
+USB replies are queued in small chunks to avoid dropping long log pages.
+With the preview open, USB `frame` returns `frame <base64 JPEG>` for the latest
+preview image, capped at 32 KB before encoding. AprilTag preview contrast is
+adjusted for display; the detector still receives the original grayscale data.
+Each AprilTag startup also runs a synthetic tag36h11 decoder self-test and records
+its result. The test does not command the motor.
 
 AprilTag preview encoding is capped at five frames per second and releases the
 camera buffer before JPEG encoding. Detection remains VGA; hardware logs are

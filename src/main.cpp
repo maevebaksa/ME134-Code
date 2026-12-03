@@ -42,6 +42,7 @@ static const char *resetName() {
     case ESP_RST_BROWNOUT: return "brownout";
     case ESP_RST_DEEPSLEEP: return "deep_sleep";
     case ESP_RST_EXT: return "external";
+    case ESP_RST_USB: return "usb";
     default: return "other";
   }
 }
@@ -581,7 +582,7 @@ static String portalHook(const String &c) {
 
 static void reply(const Cmd &c, const String &r) {
   size_t n = udp.writeTo((const uint8_t *)r.c_str(), r.length(), c.ip, c.port);
-  LOG("tx %u/%u to %s:%u\n", (unsigned)n, (unsigned)r.length(), c.ip.toString().c_str(), c.port);
+  if (n!=r.length()) Diag::event("UDP reply short bytes=%u expected=%u",(unsigned)n,(unsigned)r.length());
 }
 
 static void openPortal() {
@@ -599,7 +600,6 @@ static void process(const Cmd &c) {
   if (c.kind == 1) { applyVisionHz(c.hz); return; }
   if (c.kind == 2) { applyTagAction((int)c.hz); return; }
   if (c.kind == 3) { setState(c.hz == 2 ? ST_TAG : c.hz == 1 ? ST_TRACK : ST_STANDBY); return; }
-  LOG("rx '%s'\n", c.text);
   String r = handle(c.text);
   reply(c, r);
   if (wantSleep)  { delay(40); goSleep(); }               // let the ack leave the radio first
@@ -706,17 +706,29 @@ void setup() {
 static void serialDiagnostics() {
 #if FLAPPER_LOG
   static char line[48]; static size_t used=0; static bool overflow=false;
+  static String pending; static size_t sent=0;
+  if (!Serial) { pending=""; sent=0; return; }
+  if (sent<pending.length()) {
+    size_t room=Serial.availableForWrite();
+    size_t amount=min((size_t)64,min(room,pending.length()-sent));
+    if (amount) sent+=Serial.write((const uint8_t *)pending.c_str()+sent,amount);
+    if (sent<pending.length()) return;
+    pending=""; sent=0;
+  }
   for (unsigned budget=64;budget && Serial.available();budget--) {
     char c=Serial.read(); if (c=='\r') continue;
     if (c!='\n') { if (used<sizeof(line)-1) line[used++]=c; else overflow=true; continue; }
     line[used]=0;
-    if (overflow) Serial.println("err command too long");
-    else if (!strcmp(line,"diag")) Serial.println(Diag::summary());
-    else if (!strcmp(line,"status")) Serial.println(statusLine());
-    else if (!strcmp(line,"standby")) { setState(ST_STANDBY); Serial.println("ok standby"); }
-    else if (!strcmp(line,"logs") || !strncmp(line,"logs ",5)) Serial.println(Diag::read(used>4 ? strtoul(line+5,nullptr,10) : 0));
-    else Serial.println("err USB supports status, diag, logs, standby");
+    if (overflow) pending="err command too long";
+    else if (!strcmp(line,"diag")) pending=Diag::summary();
+    else if (!strcmp(line,"frame")) pending=CamServer::debugFrame();
+    else if (!strcmp(line,"status")) pending=statusLine();
+    else if (!strcmp(line,"standby")) { setState(ST_STANDBY); pending="ok standby"; }
+    else if (!strcmp(line,"logs") || !strncmp(line,"logs ",5)) pending=Diag::read(used>4 ? strtoul(line+5,nullptr,10) : 0);
+    else pending="err USB supports status, diag, logs, frame, standby";
+    pending+='\n'; sent=0;
     used=0; overflow=false;
+    break;
   }
 #endif
 }
