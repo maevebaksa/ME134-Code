@@ -196,7 +196,9 @@ class RobotLink:
                 endpoint = self.endpoint
                 if kind in ('status', 'connect'): self.next_poll = time.monotonic()+.7
             try:
-                reply = self.transport(*endpoint, command, timeout=.25)
+                # Camera teardown/init can exceed a second; manual drive packets stay short.
+                timeout=5 if kind.startswith('mode:') or kind in ('stop','update-stop') else .75 if kind in ('status','connect') else .25
+                reply = self.transport(*endpoint, command, timeout=timeout)
                 if reply.startswith('err'): raise ValueError(reply[4:])
                 if kind in ('status', 'connect') and not reply.startswith('state='):
                     raise ValueError('This address is not a fish')

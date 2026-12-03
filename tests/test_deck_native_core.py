@@ -10,6 +10,22 @@ from deck_server import DEFAULT_LAYOUT
 
 
 class NativeCoreTests(unittest.TestCase):
+    def test_mode_switch_has_time_for_camera_teardown(self):
+        done=threading.Event(); seen=[]
+        def transport(ip,port,command,timeout):
+            seen.append((command,timeout))
+            if command=='ble':
+                time.sleep(.3); done.set()
+                if timeout<.3: raise TimeoutError()
+                return 'ok BLE'
+            return 'state=standby control=manual'
+        replies=[]; link=RobotLink(lambda *args:replies.append(args),transport)
+        try:
+            link.connect('127.0.0.1'); link.command('ble','mode:ble')
+            self.assertTrue(done.wait(2))
+            self.assertIn(('ble',5),seen)
+        finally: link.close()
+
     def test_display_retains_missing_readings_without_feeding_navigation(self):
         t=Telemetry(); t.update('control=ble boot_id=a beacons=1:-48:0',10)
         t.update('control=ble boot_id=a beacons=',10.7)

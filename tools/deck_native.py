@@ -1022,7 +1022,7 @@ class Flapper(QWidget):
         self.updating = True; self.update_button.setEnabled(False); self.intent.reset(); self.swim_held = False
         if self.link.endpoint and self.connected and time.monotonic()-self.telemetry.received<2.5:
             self.message('Stopping fish…'); self.link.command('standby','update-stop')
-            QTimer.singleShot(2000,self.check_update_stop)
+            QTimer.singleShot(6000,self.check_update_stop)
         else: self.perform_update()
 
     def check_update_stop(self):
