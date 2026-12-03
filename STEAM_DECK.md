@@ -167,7 +167,14 @@ wrong one. Steam+X opens the keyboard for text fields.
 | B | Stop and close the current dialog |
 | D-pad | Move focus; left/right adjust a focused value |
 | LB / RB | Next screen / next control mode |
+| X / Y | Strength −/+ 5%; hold to repeat |
+| LT / RT | Frequency −/+ 0.1 Hz; hold to repeat |
 | Trackpad or touch | Point, click, drag sliders or the steering pad |
+
+Strength/frequency also have large −/+ buttons and sliders. Adjustments apply to
+the next manual drive packet while swimming, and preferred values survive restart.
+Settings panels and selectors stay inside the main window at the same resolution;
+B closes the current panel and stops the fish.
 
 Manual drive stops on release, focus loss, page changes and controller loss.
 Controls must return to neutral before motion can resume. Pending motion packets

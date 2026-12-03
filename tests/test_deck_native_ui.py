@@ -90,5 +90,37 @@ class NativeUITests(unittest.TestCase):
         w.telemetry.received-=4; w.tick()
         self.assertEqual(w.state_label.text(),'Motion —')
 
+    def test_panels_and_selectors_share_main_window(self):
+        w=self.w; w.pool_dialog(); self.app.processEvents()
+        panel=w.overlays[-1]
+        self.assertFalse(panel.isWindow()); self.assertIs(panel.window(),w)
+        self.assertEqual(panel.geometry(),w.rect())
+        self.assertEqual([x for x in self.app.topLevelWidgets() if x.isVisible()],[w])
+        w.navigate('down'); self.assertTrue(panel.isAncestorOf(self.app.focusWidget()))
+        w.gamepad.state=(0.,-1,{'y','rt'},True); before=(w.strength.value(),w.frequency.value()); w.tick()
+        self.assertEqual((w.strength.value(),w.frequency.value()),before)
+        self.assertFalse(any(c.startswith('drive ') for c in w.link.calls))
+        w.gamepad.state=(0.,0.,{'b'},True); w.tick(); self.assertFalse(w.overlays)
+        w.target.showPopup(); self.app.processEvents()
+        self.assertIs(w.overlays[-1].window(),w)
+        w.overlays[-1].reject()
+
+    def test_live_tuning_shortcuts_and_saved_values(self):
+        w=self.w; w.swim.setFocus(); w.tick()
+        w.gamepad.state=(0.,-1,{'y','rt'},True); w.tick()
+        self.assertEqual((w.strength.value(),w.frequency.value()),(50,26))
+        self.assertEqual(w.link.calls[-1],'drive 50 2.6 0')
+        # Hold-to-repeat, without moving focus away from Swim.
+        w.adjust_repeat.update(y=0,rt=0); w.last_move=0; w.tick()
+        self.assertEqual(w.link.calls[-1],'drive 55 2.7 0')
+        self.assertIs(self.app.focusWidget(),w.swim)
+        w.gamepad.state=(0.,0.,set(),True); w.tick()
+        w.gamepad.state=(0.,0.,{'x','lt'},True); w.tick()
+        self.assertEqual((w.strength.value(),w.frequency.value()),(50,26))
+        w.save()
+        import json
+        saved=json.loads((Path(self.temp.name)/'native.json').read_text())
+        self.assertEqual((saved['strength'],saved['frequency']),(50,2.6))
+
 
 if __name__=='__main__': unittest.main()

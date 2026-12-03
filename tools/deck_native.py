@@ -17,7 +17,7 @@ from PySide6.QtCore import Qt, QTimer, Signal, QObject, QPointF, QRectF
 from PySide6.QtGui import QColor, QPainter, QPen, QPixmap, QKeyEvent, QFontDatabase
 from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QStackedWidget, QSlider, QLineEdit, QSpinBox, QDoubleSpinBox,
-    QCheckBox, QDialog, QFormLayout, QComboBox, QProgressBar, QFrame)
+    QCheckBox, QProgressBar, QFrame)
 
 from deck_native_core import DriveIntent, RobotLink, Telemetry, resize_beacons, write_json
 from deck_server import (DEFAULT_LAYOUT, PositionTracker, capture_calibration, discover,
@@ -35,12 +35,11 @@ QLabel#notice {color: #98cbff; font-size: 16px;}
 QPushButton {background: #263640; border: 2px solid transparent; border-radius: 22px; padding: 10px 20px; min-height: 30px;}
 QPushButton:hover {background: #344c5b;}
 QPushButton:checked, QPushButton#primary {background: #98cbff; color: #003354;}
-QPushButton:focus, QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {border: 2px solid #e0f1ff;}
+QPushButton:focus, QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {border: 2px solid #e0f1ff;}
 QPushButton:pressed {background: #cde5ff; color: #001d32;}
 QPushButton#stop {background: #ffb4ab; color: #690005; font-weight: 700;}
 QPushButton:disabled {color: #687783; background: #222a30;}
-QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {background: #26323b; border: 2px solid transparent; border-radius: 14px; padding: 10px; min-height: 28px;}
-QComboBox QAbstractItemView {background: #26323b; selection-background-color: #004a77;}
+QLineEdit, QSpinBox, QDoubleSpinBox {background: #26323b; border: 2px solid transparent; border-radius: 14px; padding: 10px; min-height: 28px;}
 QSlider {min-height: 38px; background: #192127;}
 QSlider::groove:horizontal {height: 8px; background: #3e4d59; border-radius: 4px;}
 QSlider::sub-page:horizontal {background: #98cbff; border-radius: 4px;}
@@ -52,7 +51,7 @@ QCheckBox::indicator:checked {background: #98cbff; border-color: #98cbff;}
 QCheckBox::indicator:focus {border-color: #ffffff;}
 QProgressBar {background: #34434e; border: 0; border-radius: 4px; max-height: 8px;}
 QProgressBar::chunk {background: #98cbff; border-radius: 4px;}
-QDialog {background: #192127;}
+QFrame#overlay {background: rgba(0, 0, 0, 170);}
 '''
 
 
@@ -93,6 +92,79 @@ def number(value, low, high, decimals=0):
 class Events(QObject):
     robot = Signal(str, str, str)
     result = Signal(object, object, str)
+
+
+class InlinePanel(QFrame):
+    finished = Signal(int)
+
+    def __init__(self, owner, title):
+        super().__init__(owner)
+        self.owner = owner; self.setObjectName('overlay'); self.hide()
+        self.panel, self.content = card()
+        self.panel.setMinimumWidth(560); self.panel.setMaximumWidth(820)
+        container = QVBoxLayout(self); container.setContentsMargins(40,24,40,24)
+        container.addStretch()
+        middle = QHBoxLayout(); middle.addStretch(); middle.addWidget(self.panel); middle.addStretch()
+        container.addLayout(middle); container.addStretch()
+        self.content.addLayout(row(label(title,'heading'),button('Close',self.reject)))
+        self.result = 0; self.previous = None; self.closed = False
+
+    def open(self):
+        self.previous = QApplication.focusWidget()
+        if self.owner.intent.was_driving: self.owner.stop()
+        self.owner.intent.reset(); self.owner.swim_held = False
+        self.owner.overlays.append(self)
+        self.setGeometry(self.owner.rect()); self.show(); self.raise_()
+        controls = self.panel.findChildren(QPushButton)
+        if controls: controls[0].setFocus()
+
+    def finish(self, result):
+        if self not in self.owner.overlays: return
+        self.result = result; self.closed = True; self.hide(); self.owner.overlays.remove(self)
+        self.owner.intent.reset(); self.finished.emit(result)
+        if self.previous and self.previous.isVisible(): self.previous.setFocus()
+        self.deleteLater()
+
+    def accept(self): self.finish(1)
+    def reject(self): self.finish(0)
+
+    def keyPressEvent(self,event):
+        if event.key() == Qt.Key_Escape: self.reject(); event.accept()
+        else: super().keyPressEvent(event)
+
+
+class InlineChoice(QPushButton):
+    currentIndexChanged = Signal(int)
+
+    def __init__(self, owner):
+        super().__init__(owner)
+        self.owner = owner; self.items = []; self.index = -1
+        self.clicked.connect(self.showPopup)
+
+    def clear(self): self.items.clear(); self.index = -1; self.setText('Choose')
+    def addItem(self, text, data):
+        self.items.append((text,data))
+        if self.index < 0: self.setCurrentIndex(0)
+    def currentData(self): return self.items[self.index][1] if self.index >= 0 else None
+    def findData(self,data): return next((i for i,item in enumerate(self.items) if item[1]==data),-1)
+    def setCurrentIndex(self,index):
+        if 0 <= index < len(self.items):
+            self.index = index; self.setText(self.items[index][0]+'  ▾'); self.currentIndexChanged.emit(index)
+    def showPopup(self):
+        d,box = self.owner.dialog('Choose')
+        page = [max(0,self.index)//6]
+        choices = []
+        for n in range(6):
+            def choose(n=n): self.setCurrentIndex(page[0]*6+n); d.accept()
+            b = button('',choose); box.addWidget(b); choices.append(b)
+        def render():
+            for n,b in enumerate(choices):
+                i=page[0]*6+n; b.setVisible(i<len(self.items))
+                if i<len(self.items): b.setText(self.items[i][0])
+            previous.setEnabled(page[0]>0); following.setEnabled((page[0]+1)*6<len(self.items))
+        def turn(delta): page[0]+=delta; render()
+        previous=button('‹',lambda:turn(-1)); following=button('›',lambda:turn(1))
+        box.addLayout(row(previous,following)); render(); d.open()
 
 
 class MaterialSlider(QSlider):
@@ -239,14 +311,17 @@ class Gamepad:
                 x = self.device.get_axis(pg.CONTROLLER_AXIS_LEFTX)/32768
                 y = self.device.get_axis(pg.CONTROLLER_AXIS_LEFTY)/32768
                 mapping = {'a':pg.CONTROLLER_BUTTON_A, 'b':pg.CONTROLLER_BUTTON_B,
+                    'x':pg.CONTROLLER_BUTTON_X, 'y':pg.CONTROLLER_BUTTON_Y,
                     'left':pg.CONTROLLER_BUTTON_DPAD_LEFT, 'right':pg.CONTROLLER_BUTTON_DPAD_RIGHT,
                     'up':pg.CONTROLLER_BUTTON_DPAD_UP, 'down':pg.CONTROLLER_BUTTON_DPAD_DOWN,
                     'lb':pg.CONTROLLER_BUTTON_LEFTSHOULDER, 'rb':pg.CONTROLLER_BUTTON_RIGHTSHOULDER}
                 buttons = {name for name, key in mapping.items() if self.device.get_button(key)}
+                if self.device.get_axis(pg.CONTROLLER_AXIS_TRIGGERLEFT)>16384: buttons.add('lt')
+                if self.device.get_axis(pg.CONTROLLER_AXIS_TRIGGERRIGHT)>16384: buttons.add('rt')
             else:
                 x = self.device.get_axis(0) if self.device.get_numaxes() else 0
                 y = self.device.get_axis(1) if self.device.get_numaxes() > 1 else 0
-                buttons = {name for name, i in [('a',0),('b',1),('lb',4),('rb',5)]
+                buttons = {name for name, i in [('a',0),('b',1),('x',2),('y',3),('lb',4),('rb',5)]
                            if i < self.device.get_numbuttons() and self.device.get_button(i)}
                 hx, hy = self.device.get_hat(0) if self.device.get_numhats() else (0, 0)
                 if hx: buttons.add('right' if hx > 0 else 'left')
@@ -271,6 +346,7 @@ class Flapper(QWidget):
         self.page = 0; self.beacon_page = 0; self.video_busy = False; self.active = True
         self.updating = False; self.calibrating = False; self.last_move = 0; self.last_frame = 0
         self.closing = threading.Event()
+        self.overlays = []; self.adjust_repeat = {}
         self.events = Events(); self.events.robot.connect(self.on_robot); self.events.result.connect(self.on_result)
         self.pool = ThreadPoolExecutor(max_workers=3)
         self.link = RobotLink(self.events.robot.emit)
@@ -290,7 +366,8 @@ class Flapper(QWidget):
         except (OSError, ValueError): return fallback
 
     def save(self):
-        self.prefs.update(ip=self.ip.text().strip(), port=self.port.value(), beacons=self.beacon_addresses)
+        self.prefs.update(ip=self.ip.text().strip(), port=self.port.value(), beacons=self.beacon_addresses,
+                          strength=self.strength.value(),frequency=self.frequency.value()/10)
         write_json(self.config_dir/'native.json', self.prefs)
 
     def task(self, function, callback):
@@ -333,14 +410,20 @@ class Flapper(QWidget):
         layout.addLayout(modes)
         content = QHBoxLayout(); content.setSpacing(16)
         controls, box = card(); controls.setMaximumWidth(390)
-        self.strength_value = label('Strength 45%', 'heading'); box.addWidget(self.strength_value)
-        self.strength = MaterialSlider(Qt.Horizontal); self.strength.setRange(0, 100); self.strength.setValue(45)
+        self.strength_value = label('Strength', 'heading'); box.addWidget(self.strength_value)
+        self.strength = MaterialSlider(Qt.Horizontal); self.strength.setRange(0, 100); self.strength.setSingleStep(5); self.strength.setValue(int(self.prefs.get('strength',45)))
         self.strength.valueChanged.connect(lambda n: self.strength_value.setText(f'Strength {n}%')); box.addWidget(self.strength)
-        self.frequency = number(2.5, .2, 20, 1); box.addLayout(row(label('Frequency'), self.frequency))
+        self.strength_value.setText(f'Strength {self.strength.value()}%')
+        box.addLayout(row(button('X  −',lambda:self.adjust_tuning('x')),button('Y  +',lambda:self.adjust_tuning('y'))))
+        self.frequency_value = label('Frequency', 'heading'); box.addWidget(self.frequency_value)
+        self.frequency = MaterialSlider(Qt.Horizontal); self.frequency.setRange(2,200); self.frequency.setValue(round(float(self.prefs.get('frequency',2.5))*10))
+        self.frequency.valueChanged.connect(lambda n:self.frequency_value.setText(f'Frequency {n/10:.1f} Hz'))
+        self.frequency_value.setText(f'Frequency {self.frequency.value()/10:.1f} Hz'); box.addWidget(self.frequency)
+        box.addLayout(row(button('LT  −',lambda:self.adjust_tuning('lt')),button('RT  +',lambda:self.adjust_tuning('rt'))))
         box.addStretch()
         self.swim = button('A  Swim', role='primary'); self.swim.setMinimumHeight(70)
         self.swim.pressed.connect(lambda: self.hold(True)); self.swim.released.connect(lambda: self.hold(False)); box.addWidget(self.swim)
-        self.target = QComboBox(); self.fill_targets()
+        self.target = InlineChoice(self); self.fill_targets()
         self.go = button('Swim to beacon', self.go_beacon, 'primary')
         box.addWidget(self.target); box.addWidget(self.go)
         self.state_label = label('Motion —', 'heading'); box.addWidget(self.state_label)
@@ -477,7 +560,7 @@ class Flapper(QWidget):
         self.state_label.setText(self.telemetry.motion() if online else 'Motion —')
         x, y, buttons, attached = self.gamepad.sample() if self.gamepad else (0.,0.,set(),False)
         presses = buttons-self.previous; self.previous = buttons
-        dialog = QApplication.activeModalWidget()
+        dialog = self.overlays[-1] if self.overlays else None
         if self.active:
             if 'b' in presses:
                 if dialog: dialog.reject()
@@ -487,18 +570,22 @@ class Flapper(QWidget):
             if 'lb' in presses and not dialog: self.set_page((self.page+1)%3)
             if 'rb' in presses and not dialog and self.page == 0:
                 modes = ['manual','tag','yellow','ble']; self.set_mode(modes[(modes.index(self.mode)+1)%4])
-            if 'a' in presses and QApplication.activePopupWidget():
-                QApplication.sendEvent(QApplication.focusWidget(),QKeyEvent(QKeyEvent.KeyPress,Qt.Key_Return,Qt.NoModifier))
-            elif 'a' in presses and QApplication.focusWidget() is not self.swim:
+            if 'a' in presses and QApplication.focusWidget() is not self.swim:
                 focus = QApplication.focusWidget()
                 if isinstance(focus, QPushButton): focus.click()
                 elif isinstance(focus, QCheckBox): focus.toggle()
-                elif isinstance(focus, QComboBox): focus.showPopup()
+            for key in ('x','y','lt','rt'):
+                if key not in buttons: self.adjust_repeat.pop(key,None)
+                elif not self.overlays and self.page==0 and not self.updating:
+                    if key in presses:
+                        self.adjust_tuning(key); self.adjust_repeat[key]=now+.4
+                    elif now>=self.adjust_repeat.get(key,float('inf')):
+                        self.adjust_tuning(key); self.adjust_repeat[key]=now+.12
         gp_swim = 'a' in buttons and QApplication.focusWidget() is self.swim and attached
         if self.touch[2]: x,y = self.touch[:2]
         if not self.touch[2]: self.pad.x, self.pad.y = x,y; self.pad.update()
-        allowed = online and self.active and not dialog and not QApplication.activePopupWidget() and self.page == 0 and self.mode == 'manual' and not self.updating and not self.calibrating
-        command = self.intent.sample(x,y,gp_swim or self.swim_held,allowed,self.strength.value(),self.frequency.value())
+        allowed = online and self.active and not dialog and not self.overlays and self.page == 0 and self.mode == 'manual' and not self.updating and not self.calibrating
+        command = self.intent.sample(x,y,gp_swim or self.swim_held,allowed,self.strength.value(),self.frequency.value()/10)
         if command and (command == 'standby' or now-self.last_move > .12):
             self.link.movement(command); self.last_move = now
         self.render_beacons(); self.pool_map.update(); self.drive_map.update()
@@ -525,15 +612,12 @@ class Flapper(QWidget):
 
     def navigate(self, direction):
         focus = QApplication.focusWidget()
-        if QApplication.activePopupWidget() and focus:
-            key = {'up':Qt.Key_Up,'down':Qt.Key_Down,'left':Qt.Key_Left,'right':Qt.Key_Right}[direction]
-            QApplication.sendEvent(focus,QKeyEvent(QKeyEvent.KeyPress,key,Qt.NoModifier)); return
         # Horizontal D-pad adjusts focused values; vertical D-pad moves focus.
-        if direction in ('left','right') and isinstance(focus, (QSlider,QSpinBox,QDoubleSpinBox,QComboBox)):
+        if direction in ('left','right') and isinstance(focus, (QSlider,QSpinBox,QDoubleSpinBox)):
             key = Qt.Key_Left if direction == 'left' else Qt.Key_Right
-            if isinstance(focus,(QSpinBox,QDoubleSpinBox,QComboBox)): key = Qt.Key_Down if direction == 'left' else Qt.Key_Up
+            if isinstance(focus,(QSpinBox,QDoubleSpinBox)): key = Qt.Key_Down if direction == 'left' else Qt.Key_Up
             QApplication.sendEvent(focus, QKeyEvent(QKeyEvent.KeyPress,key,Qt.NoModifier)); return
-        scope = QApplication.activeModalWidget() or self
+        scope = self.overlays[-1] if self.overlays else self
         candidates = [w for w in scope.findChildren(QWidget) if w.isVisible() and w.isEnabled()
                       and w.focusPolicy() & Qt.TabFocus
                       and not (isinstance(w,QLineEdit) and isinstance(w.parent(),(QSpinBox,QDoubleSpinBox)))]
@@ -556,6 +640,17 @@ class Flapper(QWidget):
         if event.key() in mapping: self.navigate(mapping[event.key()]); event.accept()
         elif event.key() == Qt.Key_Escape: self.stop(); event.accept()
         else: super().keyPressEvent(event)
+
+    def focusNextPrevChild(self,forward):
+        if not self.overlays: return super().focusNextPrevChild(forward)
+        controls = [w for w in self.overlays[-1].findChildren(QWidget)
+                    if w.isVisible() and w.isEnabled() and w.focusPolicy() & Qt.TabFocus
+                    and not (isinstance(w,QLineEdit) and isinstance(w.parent(),(QSpinBox,QDoubleSpinBox)))]
+        if not controls: return False
+        focus = QApplication.focusWidget()
+        index = controls.index(focus) if focus in controls else -1
+        controls[(index+(1 if forward else -1))%len(controls)].setFocus()
+        return True
 
     def render_beacons(self):
         anchors = self.layout_data['beacons']; total = len(anchors)
@@ -586,10 +681,17 @@ class Flapper(QWidget):
         self.tracker = PositionTracker(); self.position = None
 
     def dialog(self,title):
-        d = QDialog(self); d.setWindowTitle(title); d.setMinimumWidth(560)
-        layout = QVBoxLayout(d); layout.setContentsMargins(28,24,28,24); layout.setSpacing(18)
-        layout.addLayout(row(label(title,'heading'),button('Close',d.reject)))
-        return d,layout
+        d = InlinePanel(self,title)
+        return d,d.content
+
+    def resizeEvent(self,event):
+        super().resizeEvent(event)
+        for panel in self.overlays: panel.setGeometry(self.rect())
+
+    def adjust_tuning(self,key):
+        slider,delta = {'x':(self.strength,-5),'y':(self.strength,5),
+                        'lt':(self.frequency,-1),'rt':(self.frequency,1)}[key]
+        slider.setValue(slider.value()+delta)
 
     def pool_dialog(self):
         d,box = self.dialog('Pool')
@@ -600,7 +702,7 @@ class Flapper(QWidget):
             data = dict(self.layout_data,width=width.value(),height=height.value())
             try: self.layout_data = validate_layout(data); self.save_layout(); d.accept()
             except ValueError: error.setText('Move out-of-bounds beacons before resizing.')
-        box.addWidget(button('Save',save,'primary')); d.exec()
+        box.addWidget(button('Save',save,'primary')); d.open()
 
     def beacon_dialog(self,identity):
         anchor = next(a for a in self.layout_data['beacons'] if a['id'] == identity)
@@ -617,7 +719,7 @@ class Flapper(QWidget):
         for name,command in [('Blink','identify'),('Sleep','sleep'),('Wake','wake')]:
             b = button(name,lambda c=command:self.beacon_action(identity,c,status,cancel,buttons))
             b.setEnabled(bool(ip)); controls.addWidget(b); buttons.append(b)
-        box.addLayout(controls); box.addWidget(status); d.exec()
+        box.addLayout(controls); box.addWidget(status); d.open()
 
     def find_beacons(self):
         self.message('Finding beacons…')
@@ -662,7 +764,7 @@ class Flapper(QWidget):
             capture.setEnabled(False); fit.setEnabled(False); status.setText('Hold fish still…'); measured = distance.value()
             endpoint = self.link.endpoint
             def done(result,error):
-                if not d.isVisible(): return
+                if d.closed: return
                 capture.setEnabled(True)
                 if error: status.setText(error)
                 else:
@@ -676,7 +778,7 @@ class Flapper(QWidget):
                 anchor.update(rssi1m=result['rssi1m'],exponent=result['exponent']); self.save_layout(); d.accept()
             except ValueError as exc: status.setText(str(exc)); status.setWordWrap(True)
         capture.clicked.connect(take); fit.clicked.connect(save); box.addLayout(row(capture,fit))
-        d.exec(); self.calibrating = False
+        d.finished.connect(lambda _:setattr(self,'calibrating',False)); d.open()
 
     def find_fish(self):
         self.message('Finding fish…')
@@ -686,7 +788,7 @@ class Flapper(QWidget):
             for item in items:
                 def choose(ip=item['ip']): self.ip.setText(ip); d.accept(); self.connect_robot()
                 box.addWidget(button(item['ip'],choose))
-            d.exec()
+            d.open()
         self.task(lambda:discover(self.port.value()),found)
 
     def save_steering(self):
@@ -715,7 +817,7 @@ class Flapper(QWidget):
     def input_dialog(self):
         d,box = self.dialog('Controller')
         if self.gamepad:
-            devices = QComboBox(); devices.addItem('Automatic','')
+            devices = InlineChoice(self); devices.addItem('Automatic','')
             for _,name,guid,_ in self.gamepad.devices(): devices.addItem(name,guid)
             devices.setCurrentIndex(max(0,devices.findData(self.gamepad.preferred)))
             def select(_):
@@ -724,12 +826,12 @@ class Flapper(QWidget):
             devices.currentIndexChanged.connect(select); box.addWidget(devices)
         name = label(self.gamepad.name if self.gamepad else getattr(self,'input_error','No controller'))
         name.setWordWrap(True); box.addWidget(name)
-        box.addWidget(label('Left stick  ·  swim & steer\nA  ·  select / hold Swim\nB  ·  stop / back\nD-pad  ·  navigate\nLB  ·  page     RB  ·  mode'))
+        box.addWidget(label('Left stick  ·  swim & steer\nA  ·  select / hold Swim\nB  ·  stop / back\nD-pad  ·  navigate\nX / Y  ·  strength     LT / RT  ·  frequency\nLB  ·  page     RB  ·  mode'))
         box.addWidget(label('Steam Input: Gamepad. Set trackpads to Mouse\nand trackpad clicks to Left Mouse Click.','muted'))
         live = label('','notice'); box.addWidget(live)
         timer = QTimer(d)
         timer.timeout.connect(lambda: live.setText(f'Stick {self.pad.x:+.2f}, {self.pad.y:+.2f}   '+', '.join(sorted(self.previous))))
-        timer.start(100); d.exec()
+        d.finished.connect(lambda _:timer.stop()); timer.start(100); d.open()
 
     def advanced_dialog(self):
         d,box = self.dialog('Advanced')
@@ -737,7 +839,7 @@ class Flapper(QWidget):
         box.addWidget(command)
         box.addWidget(button('Send',lambda:self.link.command(command.text())))
         info = label(' '.join(f'{k}={v}' for k,v in self.telemetry.fields.items()),'muted'); info.setWordWrap(True); box.addWidget(info)
-        d.exec()
+        d.open()
 
     def update_app(self):
         if self.updating: return
@@ -762,6 +864,7 @@ class Flapper(QWidget):
         self.task(update_controller,done)
 
     def closeEvent(self,event):
+        for panel in list(reversed(self.overlays)): panel.reject()
         self.closing.set(); self.timer.stop()
         if not self.preview: self.save()
         self.link.close(); self.pool.shutdown(wait=False,cancel_futures=True)
@@ -788,6 +891,8 @@ def main():
                 window.set_page(i,initial=True)
                 if i==1: window.mode='ble'; window.render_beacons()
                 app.processEvents(); window.grab().save(str(args.preview/f'{name}.png'))
+            window.pool_dialog(); app.processEvents()
+            window.grab().save(str(args.preview/'panel.png'))
             window.close(); app.quit()
         QTimer.singleShot(100,render)
     return app.exec()
