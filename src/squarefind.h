@@ -52,7 +52,8 @@ inline void unpack(const uint8_t *p, int i, int &r, int &g, int &b) {
   b = (lo & 0x1F) << 3;
 }
 
-inline Result find(const uint8_t *rgb565, const Buffers &B, float minPct) {
+inline Result find(const uint8_t *rgb565, const Buffers &B, float minPct,
+                   float hueMin=28, float hueMax=78, float saturation=.35f, float value=.25f) {
   Result res;
 
   // 1. gray-world gains from neutral pixels
@@ -83,7 +84,7 @@ inline Result find(const uint8_t *rgb565, const Buffers &B, float minPct) {
     if (bb > 255) bb = 255;
     float h, s, v;
     hsv(rr, gg, bb, h, s, v);
-    B.tmp[i] = (s >= 0.35f && v >= 0.25f && h >= 28.0f && h <= 78.0f) ? 1 : 0;
+    B.tmp[i] = (s >= saturation && v >= value && h >= hueMin && h <= hueMax) ? 1 : 0;
   }
   // 3x3 majority filter: a pixel stays yellow only if at least 5 of its 9 neighbourhood are
   for (int y = 0; y < H; y++) {

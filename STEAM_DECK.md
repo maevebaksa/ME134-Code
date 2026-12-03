@@ -318,6 +318,46 @@ payload, IDs 1–16, and carries no Wi-Fi credentials.
 
 ## Verification
 
+### Steering, camera, and firmware updates
+
+Manual mode offers **Timing** (stroke duration) and **Strength** (stroke power)
+steering. Sideways stick input starts a turn without needing forward input.
+Trim and reversed steering apply to both methods.
+
+In AprilTag or Yellow mode, **Camera** sets exposure, gain, brightness, and white
+balance. **Lock manual settings** uses the entered values; unchecking it restores
+automatic exposure/gain/white balance. **Detection** adjusts tag size, hold time,
+decimation, action IDs, or yellow size/speed thresholds. Yellow **Color thresholds**
+adjusts hue in degrees and minimum saturation/brightness in percent. Tag IDs,
+estimated range/yaw, and detection time appear below the video. Range depends on
+the actual printed tag size and camera calibration.
+
+Video requests retry with backoff and discard stale frames. Reset telemetry reports
+the boot ID and reset reason. The existing BOOT-button portal shortcut remains
+disabled; after a panic, watchdog, or brownout reset the fish starts in standby.
+These diagnostics do not replace checking the board's power supply or serial logs.
+
+**Beacons → Find → Power +9 dBm** raises all discovered, configured beacons to
++9 dBm and verifies their reported transmit power. This works with the previous
+beacon firmware. New firmware migrates the old low-power default once. Recalibrate
+RSSI after changing transmit power.
+
+Each board needs one USB flash of this version before Wi-Fi updates are available.
+After that, use **Settings → Update fish firmware** or **Beacons → select a beacon →
+Update firmware**. Wake sleeping beacons first. Keep the Deck app open until the
+update finishes. The Deck installs PlatformIO if needed and builds from its local
+checkout, so use **Update app** first to fetch new code. The first build needs
+internet access and can take several minutes. Build logs are stored at
+`~/.local/state/flapper/firmware.log`.
+
+The updater verifies device identity and image target, uploads to the inactive
+application slot, and checks for a new boot ID. Working Wi-Fi credentials and IDs
+remain on the device; credentials and firmware binaries are not published to GitHub.
+The fish stops before updating and starts in standby afterward. An interrupted or
+rejected upload does not activate the incomplete image. If DHCP changes the address,
+use Find again. Physical OTA, radio range, and camera endurance still need hardware
+verification.
+
 ```sh
 python -m pip install -r tools/deck-requirements.txt
 python -m unittest discover -s tests -v

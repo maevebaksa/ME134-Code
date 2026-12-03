@@ -18,6 +18,7 @@ struct Tune {
 // Yellow-square tracking (track mode). The tail frequency falls linearly from fmax (square just visible,
 // minPct of the view) to fmin (square almost at stopPct), and the tail stops completely at stopPct.
 struct VisionCfg {
+  float hueMin = 28, hueMax = 78, saturation = .35f, value = .25f;
   float    fmax     = 8.0f;    // Hz when the square is small / far (area <= minPct)
   float    fmin     = 0.8f;    // Hz once the square reaches slowPct
   float    minPct   = 0.5f;    // smaller than this % of the view is "no square" -> tail stops
@@ -39,6 +40,14 @@ struct TagCfg {
   bool    vflip = true;      // the milestone sketch flips the image vertically for the XIAO mount
 };
 
+struct CameraCfg {
+  bool locked = false;
+  uint16_t exposure = 300;
+  uint8_t gain = 0;
+  int8_t brightness = 0;
+  uint8_t whiteBalance = 1;
+};
+
 struct Config {
 #if defined(DEFAULT_WIFI_SSID) && defined(DEFAULT_WIFI_PASS)
   char     ssid[33] = DEFAULT_WIFI_SSID;
@@ -56,6 +65,7 @@ struct Config {
   Tune     tune;
   VisionCfg vision;
   TagCfg   tag;
+  CameraCfg camera;
   uint8_t  bootState = 2;           // what a power-up starts: 0 standby, 1 yellow tracking, 2 AprilTag
 };
 

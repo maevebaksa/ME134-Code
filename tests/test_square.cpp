@@ -32,6 +32,13 @@ int main() {
     assert(!find(image.data(),buffers,.5f).found);
   }
   uint8_t payload[] = {255,255,'F','I','S',1,16}; uint8_t id=0;
+  for (int y=0;y<H;y++) for (int x=0;x<W;x++) {
+    bool in=abs(x-80)<20&&abs(y-60)<20;
+    pixel(image,y*W+x,in?235:200,in?215:200,in?40:200);
+  }
+  assert(find(image.data(),buffers,.5f).found);
+  assert(!find(image.data(),buffers,.5f,100,150).found);
+  assert(find(image.data(),buffers,.5f,20,90,.2f,.2f).found);
   assert(decodeBeacon(payload,7,id) && id==16);
   assert(!decodeBeacon(payload,6,id)); payload[6]=0; assert(!decodeBeacon(payload,7,id));
   puts("45 square rotations, circle/bar/red/noise rejection, beacon payload validation passed");

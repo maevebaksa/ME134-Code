@@ -23,6 +23,7 @@ volatile uint32_t lastCaptureMs = 0;
 uint8_t *jpg = nullptr;                     // newest frame, shared with the handlers
 size_t jpgLen = 0;
 volatile uint32_t seq = 0;
+volatile uint32_t frameAt = 0;
 
 httpd_handle_t ctl = nullptr, strm = nullptr;
 
@@ -63,10 +64,11 @@ esp_err_t captureH(httpd_req_t *req) {
   lastCaptureMs = millis();
   if (!capBuf) return ESP_FAIL;
   size_t len = 0;
+  uint32_t frameTime = 0, frameSeq = 0;
   for (int i = 0; i < 50 && !len; i++) {                // first request after a mode start: wait for a frame
     if (xSemaphoreTake(mtx, pdMS_TO_TICKS(100))) {
-      len = jpgLen;
-      if (len) memcpy(capBuf, jpg, len);
+      len = millis()-frameAt <= 2500 ? jpgLen : 0;
+      if (len) { memcpy(capBuf, jpg, len); frameTime = frameAt; frameSeq = seq; }
       xSemaphoreGive(mtx);
     }
     if (!len) vTaskDelay(pdMS_TO_TICKS(30));
@@ -74,7 +76,17 @@ esp_err_t captureH(httpd_req_t *req) {
   httpd_resp_set_type(req, "image/jpeg");
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-  return len ? httpd_resp_send(req, (const char *)capBuf, len) : httpd_resp_send_500(req);
+  char age[16], sequence[16];
+  snprintf(age,sizeof age,"%lu",(unsigned long)(millis()-frameTime));
+  snprintf(sequence,sizeof sequence,"%lu",(unsigned long)frameSeq);
+  httpd_resp_set_hdr(req,"X-Frame-Age-Ms",age);
+  httpd_resp_set_hdr(req,"X-Frame-Sequence",sequence);
+  if (!len) {
+    httpd_resp_set_status(req,"503 Service Unavailable");
+    httpd_resp_set_hdr(req,"Retry-After","1");
+    return httpd_resp_send(req,"Camera warming up",HTTPD_RESP_USE_STRLEN);
+  }
+  return httpd_resp_send(req, (const char *)capBuf, len);
 }
 
 // Clients that ask for /stream on port 80 are sent to the stream server on port 81.
@@ -246,6 +258,7 @@ void CamServer::publish(const uint8_t *data, size_t len) {
   if (xSemaphoreTake(mtx, pdMS_TO_TICKS(50))) {
     memcpy(jpg, data, len);
     jpgLen = len;
+    frameAt = millis();
     seq++;
     xSemaphoreGive(mtx);
   }

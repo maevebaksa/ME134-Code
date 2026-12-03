@@ -19,7 +19,8 @@ from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, 
     QPushButton, QStackedWidget, QSlider, QLineEdit, QSpinBox, QDoubleSpinBox,
     QCheckBox, QProgressBar, QFrame)
 
-from deck_native_core import DriveIntent, RobotLink, Telemetry, resize_beacons, write_json
+from deck_native_core import DriveIntent, RobotLink, Telemetry, resize_beacons, write_json, boost_beacon
+from deck_firmware import install_firmware
 from deck_server import (DEFAULT_LAYOUT, PositionTracker, capture_calibration, discover,
                          exchange, fit_calibration, robot_address, update_controller, validate_layout)
 
@@ -92,6 +93,7 @@ def number(value, low, high, decimals=0):
 class Events(QObject):
     robot = Signal(str, str, str)
     result = Signal(object, object, str)
+    progress = Signal(str)
 
 
 class InlinePanel(QFrame):
@@ -345,9 +347,12 @@ class Flapper(QWidget):
         self.touch = (0., 0., False); self.swim_held = False; self.previous = set()
         self.page = 0; self.beacon_page = 0; self.video_busy = False; self.active = True
         self.updating = False; self.calibrating = False; self.last_move = 0; self.last_frame = 0
+        self.camera_retry_at = 0; self.camera_failures = 0; self.camera_generation = 0
+        self.last_boot_id = None
         self.closing = threading.Event()
         self.overlays = []; self.adjust_repeat = {}
         self.events = Events(); self.events.robot.connect(self.on_robot); self.events.result.connect(self.on_result)
+        self.events.progress.connect(self.message)
         self.pool = ThreadPoolExecutor(max_workers=3)
         self.link = RobotLink(self.events.robot.emit)
         self.gamepad = None
@@ -429,10 +434,20 @@ class Flapper(QWidget):
         self.state_label = label('Motion —', 'heading'); box.addWidget(self.state_label)
         content.addWidget(controls, 2)
         visual, box = card(); self.visual = QStackedWidget()
+        self.steering_modes = {}
+        steering_row = QHBoxLayout(); self.steering_label=label('Steering','muted'); steering_row.addWidget(self.steering_label)
+        for title,command in [('Timing','time'),('Strength','amp')]:
+            b = button(title,lambda c=command:self.set_steering_mode(c)); b.setCheckable(True)
+            self.steering_modes[command]=b; steering_row.addWidget(b)
+        box.addLayout(steering_row)
+        self.camera_settings_button=button('Camera',self.camera_dialog)
+        self.detection_button=button('Detection',self.detection_dialog)
+        box.addLayout(row(self.camera_settings_button,self.detection_button))
         self.pad = Pad(); self.pad.changed.connect(self.pad_changed); self.visual.addWidget(self.pad)
         self.camera = label('Camera'); self.camera.setAlignment(Qt.AlignCenter); self.camera.setMinimumSize(300, 220); self.visual.addWidget(self.camera)
         self.drive_map = PoolMap(self); self.visual.addWidget(self.drive_map)
         box.addWidget(self.visual, 1); content.addWidget(visual, 3)
+        self.vision_info=label('','muted'); self.vision_info.setWordWrap(True); box.addWidget(self.vision_info)
         layout.addLayout(content, 1); self.pages.addWidget(page)
         self.show_mode()
 
@@ -459,7 +474,8 @@ class Flapper(QWidget):
         self.position_label = label('RSSI position —', 'muted'); box.addWidget(self.position_label)
         self.count = number(len(self.layout_data['beacons']), 1, 16); self.count.valueChanged.connect(self.change_count)
         box.addLayout(row(label('Beacons'), self.count))
-        box.addWidget(button('Find beacons on Wi-Fi', self.find_beacons)); body.addWidget(map_card, 1)
+        self.power_button = button('Power +9 dBm',self.boost_beacons)
+        box.addLayout(row(button('Find',self.find_beacons),self.power_button)); body.addWidget(map_card, 1)
         self.pages.addWidget(page); self.render_beacons()
 
     def build_settings(self):
@@ -479,6 +495,7 @@ class Flapper(QWidget):
         self.reverse = QCheckBox('Reverse left / right'); box.addWidget(self.reverse)
         box.addWidget(button('Save steering', self.save_steering, 'primary')); box.addStretch()
         self.update_button = button('Update app', self.update_app); box.addWidget(self.update_button)
+        box.addWidget(button('Update fish firmware',lambda:self.firmware_update()))
         box.addWidget(button('Exit', self.close)); body.addWidget(right, 1); self.pages.addWidget(page)
 
     def fill_targets(self):
@@ -491,6 +508,10 @@ class Flapper(QWidget):
         manual = self.mode == 'manual'
         self.swim.setVisible(manual); self.target.setVisible(self.mode == 'ble'); self.go.setVisible(self.mode == 'ble')
         self.visual.setCurrentIndex(0 if manual else 2 if self.mode == 'ble' else 1)
+        for b in self.steering_modes.values(): b.setVisible(manual)
+        self.steering_label.setVisible(manual)
+        camera=self.mode in ('tag','yellow')
+        self.camera_settings_button.setVisible(camera); self.detection_button.setVisible(camera); self.vision_info.setVisible(camera)
 
     def set_page(self, page, initial=False):
         if not initial and self.intent.was_driving: self.stop()
@@ -515,18 +536,26 @@ class Flapper(QWidget):
         if error:
             if kind == 'update-stop': self.updating = False; self.update_button.setEnabled(True)
             if kind.startswith('mode:'): self.mode = self.telemetry.fields.get('control','manual'); self.show_mode()
-            if kind in ('drive','status','connect'): self.connected = False; self.intent.reset()
+            if kind == 'drive' or (kind in ('status','connect') and time.monotonic()-self.telemetry.received>=2.5):
+                self.connected = False; self.intent.reset()
             if kind != 'status': self.message(error)
             return
         if kind in ('status', 'connect'):
             self.connected = True; self.telemetry.update(reply)
+            for mode,b in self.steering_modes.items(): b.setChecked(mode==self.telemetry.fields.get('mode','time'))
             self.mode = self.telemetry.fields.get('control', 'manual'); self.show_mode()
             self.state_label.setText(self.telemetry.motion())
             self.position = self.tracker.update(self.layout_data, self.telemetry.readings)
+            f=self.telemetry.fields
+            self.vision_info.setText((f"Tags: {f.get('tags','none')} · {f.get('det','—')}" if self.mode=='tag'
+                                     else f"Area {f.get('area','—')} · {f.get('fps','—')} fps"))
             if kind == 'connect':
                 self.message(''); self.trim.setValue(int(self.telemetry.fields.get('trim',0)))
                 self.reverse.setChecked(self.telemetry.fields.get('reverse') == '1')
                 self.poll.setValue(int(self.telemetry.fields.get('poll',10)))
+            boot=f.get('boot_id')
+            if boot and self.last_boot_id and boot!=self.last_boot_id: self.message('Fish restarted: '+f.get('reset','unknown'))
+            if boot: self.last_boot_id=boot
         elif kind.startswith('mode:'):
             self.mode = kind.split(':')[1]; self.intent.reset(); self.show_mode(); self.message('')
             self.camera.clear(); self.camera.setText('Camera')
@@ -536,10 +565,12 @@ class Flapper(QWidget):
 
     def set_mode(self, mode):
         if not self.connected or self.updating: self.message('Connect the fish first'); return
+        self.camera_generation+=1; self.camera_retry_at=0; self.camera_failures=0
         self.intent.reset(); self.swim_held = False; self.mode = mode; self.show_mode()
         self.link.command(mode, 'mode:'+mode)
 
     def stop(self):
+        self.camera_generation+=1
         self.intent.reset(); self.swim_held = False; self.touch = (0.,0.,False)
         self.link.command('standby', 'stop'); self.mode = 'manual'; self.show_mode()
 
@@ -592,17 +623,29 @@ class Flapper(QWidget):
         if self.position and self.position.get('valid') and online and self.mode == 'ble':
             self.position_label.setText(f"RSSI estimate · {self.position['x']:.2f}, {self.position['y']:.2f} m")
         else: self.position_label.setText('RSSI position —')
-        if online and self.mode in ('tag','yellow') and self.page == 0 and not self.video_busy and now-self.last_frame > .2:
-            self.video_busy = True; self.last_frame = now; ip = self.link.endpoint[0]; mode = self.mode
+        if self.link.endpoint and self.mode in ('tag','yellow') and self.page == 0 and not self.video_busy and now>=self.camera_retry_at:
+            self.video_busy = True; self.last_frame = now; ip = self.link.endpoint[0]; mode = self.mode; generation=self.camera_generation
             def capture():
-                with urlopen('http://'+ip+'/capture', timeout=1.5) as response: return response.read(2_000_000)
+                with urlopen('http://'+ip+'/capture', timeout=6) as response:
+                    if int(response.headers.get('X-Frame-Age-Ms','0'))>2500: raise ValueError('Stale camera frame')
+                    return response.read(2_000_000)
             def frame(data,error):
                 self.video_busy = False
-                if mode != self.mode: return
-                if error: self.camera.setText('Camera unavailable'); return
+                if generation!=self.camera_generation or mode!=self.mode or ip!=self.link.endpoint[0]: return
+                if error:
+                    self.camera_failures+=1; self.camera_retry_at=time.monotonic()+min(4,.5*2**min(3,self.camera_failures-1))
+                    self.camera.setText('Camera reconnecting…'); return
                 pixmap = QPixmap()
-                if pixmap.loadFromData(data): self.camera.setPixmap(pixmap.scaled(self.camera.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                self.camera_retry_at=time.monotonic()+.35
+                if pixmap.loadFromData(data):
+                    self.camera_failures=0; self.camera.setPixmap(pixmap.scaled(self.camera.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                else: self.camera.setText('Invalid camera frame')
             self.task(capture,frame)
+
+    def set_steering_mode(self,mode):
+        if not self.connected or self.updating: self.message('Connect the fish first'); return
+        self.stop(); self.link.command('mode '+mode,transition=False); self.link.command('save',transition=False)
+        for key,b in self.steering_modes.items(): b.setChecked(key==mode)
 
     def app_state(self, state):
         self.active = state == Qt.ApplicationActive
@@ -719,7 +762,75 @@ class Flapper(QWidget):
         for name,command in [('Blink','identify'),('Sleep','sleep'),('Wake','wake')]:
             b = button(name,lambda c=command:self.beacon_action(identity,c,status,cancel,buttons))
             b.setEnabled(bool(ip)); controls.addWidget(b); buttons.append(b)
-        box.addLayout(controls); box.addWidget(status); d.open()
+        box.addLayout(controls); box.addWidget(status)
+        box.addWidget(button('Update firmware',lambda:self.firmware_update(identity)))
+        d.open()
+
+    def firmware_update(self,identity=None):
+        if self.updating: self.message('An update is already running'); return
+        address=self.beacon_addresses.get(str(identity),{}) if identity is not None else {}
+        endpoint=(address.get('ip'),4211) if identity is not None else self.link.endpoint
+        if not endpoint or not endpoint[0]: self.message('Connect or Find the device first'); return
+        self.updating=True; self.intent.reset(); self.swim_held=False
+        def done(result,error):
+            self.updating=False; self.message(error or result)
+        self.task(lambda:install_firmware(*endpoint,identity,address.get('mac',''),self.events.progress.emit,self.closing),done)
+
+    def camera_dialog(self):
+        f=self.telemetry.fields; d,box=self.dialog('Camera')
+        locked=QCheckBox('Lock manual settings'); locked.setChecked(f.get('cam_lock')=='1'); box.addWidget(locked)
+        exposure=number(int(f.get('cam_exp',300)),0,1200); gain=number(int(f.get('cam_gain',0)),0,30)
+        brightness=number(int(f.get('cam_bright',0)),-2,2); wb=InlineChoice(self)
+        for name,value in [('Daylight',1),('Cloudy',2),('Office',3),('Home',4)]: wb.addItem(name,value)
+        wb.setCurrentIndex(max(0,wb.findData(int(f.get('cam_wb',1)))))
+        box.addLayout(row(label('Exposure'),exposure,label('Gain'),gain))
+        box.addLayout(row(label('Brightness'),brightness)); box.addLayout(row(label('White balance'),wb))
+        def apply():
+            self.link.command(f'camera {int(locked.isChecked())} {exposure.value()} {gain.value()} {brightness.value()} {wb.currentData()}')
+            self.link.command('save',transition=False); d.accept()
+        box.addWidget(button('Apply + save',apply,'primary')); d.open()
+
+    def detection_dialog(self):
+        f=self.telemetry.fields; tag=self.mode=='tag'; d,box=self.dialog('AprilTag' if tag else 'Yellow square')
+        controls=[]
+        definitions=([('Tag size · cm','tagsize',17.27,.1,100,2),('Hold · ms','taghold',2500,200,30000,0),
+                      ('Decimation','tagdecimate',2,1,8,1),('Turn bias','tagturn',60,0,100,0)] if tag else
+                     [('Minimum area · %','min',.5,.1,80,1),('Slow area · %','slowarea',10,.2,90,1),
+                      ('Stop area · %','stoparea',50,10,95,1),('Min frequency','fmin',.8,.2,15,1),('Max frequency','fmax',8,.5,15,1)])
+        pending=[]
+        for title,key,default,low,high,decimals in definitions:
+            field={'slowarea':'slow','stoparea':'stop'}.get(key,key)
+            control=number(float(f.get(field,default)),low,high,decimals) if decimals else number(int(f.get(field,default)),low,high)
+            pending.extend([label(title),control]); controls.append((key,control))
+            if len(pending)==4: box.addLayout(row(*pending)); pending=[]
+        if pending: box.addLayout(row(*pending))
+        if not tag: box.addWidget(button('Color thresholds',self.yellow_color_dialog))
+        ids=[]
+        if tag:
+            mapping=f.get('tagmap','1,2,3,4').split(',')
+            for index,title in enumerate(['Forward','Right','Left','Stop']):
+                ids.append(number(int(mapping[index]),-1,586))
+            box.addLayout(row(*[label(t) for t in ['Forward','Right','Left','Stop']]))
+            box.addLayout(row(*ids))
+        info=label(self.vision_info.text(),'muted'); info.setWordWrap(True); box.addWidget(info)
+        def apply():
+            for index,(key,control) in enumerate(controls): self.link.command(f'{key} {control.value()}',transition=index==0)
+            if ids: self.link.command('tagmap '+' '.join(str(c.value()) for c in ids),transition=False)
+            self.link.command('save',transition=False); d.accept()
+        box.addWidget(button('Apply + save',apply,'primary')); d.open()
+
+    def yellow_color_dialog(self):
+        f=self.telemetry.fields; d,box=self.dialog('Yellow color')
+        lo=number(float(f.get('hue_min',28)),0,359,1); hi=number(float(f.get('hue_max',78)),0,360,1)
+        sat=number(float(f.get('saturation',.35))*100,0,100,1); val=number(float(f.get('value',.25))*100,0,100,1)
+        box.addLayout(row(label('Hue from'),lo,label('to'),hi))
+        box.addLayout(row(label('Min saturation · %'),sat)); box.addLayout(row(label('Min brightness · %'),val))
+        error=label('','notice'); box.addWidget(error)
+        def apply():
+            if lo.value()>hi.value(): error.setText('Hue minimum exceeds maximum'); return
+            self.link.command(f'yellowcolor {lo.value()} {hi.value()} {sat.value()/100:.3f} {val.value()/100:.3f}')
+            self.link.command('save',transition=False); d.accept()
+        box.addWidget(button('Apply + save',apply,'primary')); d.open()
 
     def find_beacons(self):
         self.message('Finding beacons…')
@@ -730,6 +841,25 @@ class Flapper(QWidget):
                 if fields.get('device') == 'beacon': self.beacon_addresses[fields['id']] = dict(ip=item['ip'],mac=fields.get('mac',''))
             self.save(); self.message(f'{len(items)} beacons found')
         self.task(lambda:discover(4211),found)
+
+    def boost_beacons(self):
+        if not self.beacon_addresses: self.message('Find awake beacons first'); return
+        self.power_button.setEnabled(False); self.message('Setting beacon power…')
+        addresses={str(a['id']):self.beacon_addresses.get(str(a['id'])) for a in self.layout_data['beacons']}
+        def run():
+            good=[]; failed=[]
+            for identity,address in addresses.items():
+                try:
+                    if not address: raise ValueError('Not discovered')
+                    boost_beacon(int(identity),address); good.append(identity)
+                except (OSError,ValueError): failed.append(identity)
+            return good,failed
+        def done(result,error):
+            self.power_button.setEnabled(True)
+            if error: self.message(error); return
+            good,failed=result
+            self.message(f'+9 dBm confirmed: {", ".join(good) or "none"}'+(f' · Failed: {", ".join(failed)}' if failed else ' · Recalibrate RSSI'))
+        self.task(run,done)
 
     def beacon_action(self,identity,command,status,cancel,buttons):
         address = self.beacon_addresses[str(identity)].copy(); status.setText('Waiting…')

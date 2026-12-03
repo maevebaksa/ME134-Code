@@ -1,6 +1,7 @@
 #include "motor.h"
 #include "steering.h"
 #include "motion.h"
+#include "stroke.h"
 #include <driver/gpio.h>
 
 static const int IN1 = D0;
@@ -31,29 +32,17 @@ void Motor::begin() {
 void Motor::setTune(const Tune &t) { tune = t; }
 
 static void startPhase() {
-  float period = 1000.0f / tune.freq;
-  float split  = 0.5f;                         // fraction of the period spent on stroke 0
-  float scale0 = 1.0f, scale1 = 1.0f;
-  float b = steeringBias(tune.bias, tune.trim, tune.reverse) / 100.0f;
-
-  if (tune.biasMode == 0) {
-    split = constrain(0.5f - b / 2.0f, 0.05f, 0.95f);   // +bias: spend longer on stroke 1
-  } else {
-    if (b > 0) scale0 = 1.0f - b;              // +bias: weaken stroke 0
-    if (b < 0) scale1 = 1.0f + b;              // -bias: weaken stroke 1
-  }
-
-  uint32_t dur = max(10.0f, period * (phase == 0 ? split : 1.0f - split));
+  const auto plan = planStroke(tune.strength,tune.freq,tune.bias,tune.trim,tune.reverse,tune.biasMode != 0);
+  uint32_t dur = plan.ms[phase];
   uint32_t now = millis();
   phaseEnd = (int32_t)(now - phaseEnd) > (int32_t)dur ? now + dur : phaseEnd + dur;  // no drift, resync if late
 
-  uint32_t full = tune.strength * 255 / 100;
   if (phase == 0) {
     ledcWrite(IN2, 0);
-    ledcWrite(IN1, (uint32_t)(full * scale0));
+    ledcWrite(IN1, plan.duty[0]);
   } else {
     ledcWrite(IN1, 0);
-    ledcWrite(IN2, (uint32_t)(full * scale1));
+    ledcWrite(IN2, plan.duty[1]);
   }
 }
 

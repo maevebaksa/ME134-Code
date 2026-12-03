@@ -122,5 +122,40 @@ class NativeUITests(unittest.TestCase):
         saved=json.loads((Path(self.temp.name)/'native.json').read_text())
         self.assertEqual((saved['strength'],saved['frequency']),(50,2.6))
 
+    def test_vision_panels_fit_and_send_settings(self):
+        from PySide6.QtWidgets import QPushButton
+        w=self.w
+        for mode,method,prefix in [('tag',w.detection_dialog,'tagmap '),('yellow',w.detection_dialog,'min '),
+                                   ('yellow',w.yellow_color_dialog,'yellowcolor '),('tag',w.camera_dialog,'camera ')]:
+            w.mode=mode; w.show_mode(); method(); self.app.processEvents()
+            panel=w.overlays[-1]
+            self.assertTrue(w.rect().contains(panel.panel.geometry()))
+            apply=next(b for b in panel.findChildren(QPushButton) if b.text()=='Apply + save')
+            self.assertTrue(panel.rect().contains(apply.mapTo(panel,QPoint(0,apply.height()))))
+            apply.click()
+            self.assertTrue(any(c.startswith(prefix) for c in w.link.calls))
+            self.assertEqual(w.link.calls[-1],'save')
+
+    def test_turn_without_forward_and_steering_mode(self):
+        w=self.w; w.tick(); w.gamepad.state=(1.,0.,set(),True); w.tick()
+        self.assertEqual(w.link.calls[-1],'drive 45 2.5 100')
+        w.set_steering_mode('amp')
+        self.assertEqual(w.link.calls[-3:],['standby','mode amp','save'])
+
+    def test_camera_retry_survives_transient_status_loss(self):
+        w=self.w; pending=[]; w.task=lambda run,done:pending.append((run,done))
+        w.on_robot('status','state=tag control=tag boot_id=one reset=power_on','')
+        w.on_robot('status','','timeout'); self.assertTrue(w.connected)
+        w.tick(); self.assertEqual(len(pending),1)
+        w.tick(); self.assertEqual(len(pending),1)
+        pending[0][1](None,'timeout')
+        self.assertEqual(w.camera.text(),'Camera reconnecting…')
+        w.tick(); self.assertEqual(len(pending),1)
+        w.camera_retry_at=0; w.tick(); self.assertEqual(len(pending),2)
+        w.mode='manual'; w.show_mode(); pending[1][1](None,'late error')
+        self.assertEqual(w.mode,'manual')
+        w.on_robot('status','state=standby control=manual boot_id=two reset=brownout','')
+        self.assertIn('brownout',w.notice.text())
+
 
 if __name__=='__main__': unittest.main()

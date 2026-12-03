@@ -396,7 +396,9 @@ void Tags::setParams(const TagCfg &cfg) {
   portENTER_CRITICAL(&cfgMux);
   C = cfg;
   portEXIT_CRITICAL(&cfgMux);
-  if (running) { sensor_t *s = esp_camera_sensor_get(); if (s) applySensor(s, C); }
+  if (running) { sensor_t *s = esp_camera_sensor_get(); if (s) {
+    s->set_hmirror(s,C.vflip ? 1 : 0); s->set_vflip(s,C.vflip ? 1 : 0);
+  } }
 }
 
 Tags::Info Tags::info() {

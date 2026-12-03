@@ -9,6 +9,7 @@
 #include "networks.h"
 #include "beacon_identify.h"
 #include "beacon_sleep.h"
+#include "ota_service.h"
 #ifndef BEACON_LED_PIN
 #define BEACON_LED_PIN -1
 #endif
@@ -16,6 +17,7 @@
 #define BEACON_LED_ACTIVE_LOW 0
 #endif
 static uint8_t id = 1;
+static uint32_t bootId = 0;
 static bool sleeping = false;
 static constexpr uint32_t SLEEP_SECONDS = 10, RTC_MAGIC = 0xBEAC0011;
 RTC_DATA_ATTR static uint32_t sleepMagic = 0;
@@ -39,7 +41,7 @@ static String identify() {
 static Config cfg;
 static WebServer web(80);
 static WiFiUDP udp;
-static int8_t tx = -12;
+static int8_t tx = 9;
 #if CONFIG_IDF_TARGET_ESP32
 static constexpr int TX_MIN = -12, TX_MAX = 9;
 #else
@@ -70,13 +72,21 @@ static void advertise() {
 }
 static String status() {
   return "device=beacon id=" + String(id) + " tx=" + String(tx) +
+    " boot_id=" + String(bootId,HEX) +
     " mode=" + String(sleeping ? "sleeping" : "awake") + " poll=" + String(SLEEP_SECONDS) +
     " mac=" + WiFi.macAddress() +
     " identifying=" + String(identification.active ? 1 : 0) + " led_pin=" + String(BEACON_LED_PIN) +
     " tx_actual=" + String(NimBLEDevice::getPower(NimBLETxPowerType::Advertise)) +
-    " ip=" + WiFi.localIP().toString() + " rssi=" + String(WiFi.RSSI());
+    " ip=" + WiFi.localIP().toString() + " rssi=" + String(WiFi.RSSI()) + Ota::status();
 }
 static String beaconControl(const String &command) {
+  if (command == "ota") {
+    sleepWanted=false; sleepPending=false; sleeping=false; NimBLEDevice::getAdvertising()->stop();
+    String reply=Ota::begin(cfg);
+    if (!Ota::active) advertise();
+    return reply;
+  }
+  if (Ota::active && command!="status") return "err firmware upload active";
   if (command == "identify") return identify();
   if (command == "sleep") {
     sleeping = true; NimBLEDevice::getAdvertising()->stop();
@@ -172,22 +182,24 @@ static const char PAGE[] PROGMEM = R"HTML(<!doctype html><meta name=viewport con
 <form method=post action=/wake><button>Wake beacon</button></form>
 <p>Sleep stops BLE and wakes every 10 seconds to check Wi-Fi for a Wake command. Use the Deck's retrying Wake button. Power cycling starts awake.</p>
 <form method=post action=/configure><label>Beacon ID <input name=id type=number min=1 max=16 required></label>
-<label>BLE power (dBm) <input name=tx type=number min=%TX_MIN% max=%TX_MAX% value=-12 required></label>
+<label>BLE power (dBm) <input name=tx type=number min=%TX_MIN% max=%TX_MAX% value=%TX% required></label>
 <button>Save beacon</button></form><h2>Wi-Fi</h2><p>Leave this form alone to keep the shared firmware networks.</p>
 <form method=post action=/wifi><label>SSID <input name=ssid maxlength=32 required></label>
 <label>Password <input name=pass type=password maxlength=64></label><button>Save network and restart</button></form>
 <p><a href=/status>Status</a> · <a href=/scan>Scan networks</a></p>)HTML";
 
 void setup() {
+  bootId = esp_random();
   bootAt = millis();
   sleeping = esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER && sleepMagic == RTC_MAGIC && sleepWanted;
   if (!sleeping) { sleepWanted = false; wakeNetwork = 0; }
   Serial.begin(115200);
   if (BEACON_LED_PIN >= 0) { pinMode(BEACON_LED_PIN, OUTPUT); ledService(); }
   settingsLoad(cfg);
-  Preferences p; p.begin("beacon", true);
+  Preferences p; p.begin("beacon", false);
   id = constrain(p.getUChar("id", 1), 1, 16);
-  tx = constrain(p.getChar("tx", -12), TX_MIN, TX_MAX); p.end();
+  if (!p.getBool("power_v2", false)) { p.putChar("tx", 9); p.putBool("power_v2", true); }
+  tx = constrain(p.getChar("tx", 9), TX_MIN, TX_MAX); p.end();
   NimBLEDevice::init("FishBeacon");
   advertise();
   count = networkList(cfg, networks, true);
@@ -199,6 +211,7 @@ void setup() {
   WiFi.persistent(false); WiFi.mode(WIFI_STA); WiFi.setAutoReconnect(false);
   web.on("/", [] {
     String page(PAGE); page.replace("%TX_MIN%", String(TX_MIN)); page.replace("%TX_MAX%", String(TX_MAX));
+    page.replace("%TX%", String(tx));
     web.send(200, "text/html", page);
   });
   web.on("/status", [] { web.send(200, "text/plain", status()); });
@@ -235,6 +248,8 @@ void setup() {
   attemptAt = millis() - 15000;
 }
 void loop() {
+  const bool wasOta=Ota::active; Ota::loop();
+  if (wasOta && !Ota::active) advertise();
   serialService();
   ledService();
   if (WiFi.status() == WL_CONNECTED) {
@@ -267,7 +282,7 @@ void loop() {
   if (size) {
     char buf[64]; int n = udp.read(buf, sizeof(buf) - 1); buf[max(n, 0)] = 0;
     String command(buf); command.trim();
-    if (command == "status" || command == "discover" || command == "identify" || command == "sleep" || command == "wake") {
+    if (command == "status" || command == "discover" || command == "identify" || command == "sleep" || command == "wake" || command == "ota") {
       String s = beaconControl(command);
       udp.beginPacket(udp.remoteIP(), udp.remotePort()); udp.print(s); udp.endPacket();
     }

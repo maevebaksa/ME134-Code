@@ -4,8 +4,25 @@ import json
 from pathlib import Path
 import threading
 import time
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
-from deck_server import exchange, parse_readings, validate_layout
+from deck_server import exchange, parse_readings, validate_layout, robot_address
+
+
+def boost_beacon(identity, address):
+    ip = robot_address(address['ip'])
+    def verify(reply):
+        fields = dict(p.split('=',1) for p in reply.split() if '=' in p)
+        if fields.get('device')!='beacon' or fields.get('id')!=str(identity) or (address.get('mac') and fields.get('mac')!=address['mac']):
+            raise ValueError('Beacon identity changed; Find again')
+        return fields
+    verify(exchange(ip,4211,'status',timeout=1))
+    request = Request(f'http://{ip}/configure',data=urlencode({'id':identity,'tx':9}).encode(),
+                      headers={'Content-Type':'application/x-www-form-urlencoded'},method='POST')
+    with urlopen(request,timeout=5) as response: fields=verify(response.read(4096).decode())
+    if fields.get('tx_actual')!='9': raise ValueError('Beacon did not confirm +9 dBm')
+    return fields
 
 
 def write_json(path, data):
@@ -73,7 +90,7 @@ class DriveIntent:
             self.armed = False
         elif neutral:
             self.armed = True
-        throttle = 1 if swim else max(0, (-y-.16)/.84)
+        throttle = 1 if swim else max(0, (-y-.16)/.84, (abs(x)-.16)/.84)
         moving = allowed and self.armed and throttle > 0
         if moving:
             bias = 0 if abs(x) < .16 else round(max(-1, min(1, x))*100)

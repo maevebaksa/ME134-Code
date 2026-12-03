@@ -10,6 +10,10 @@ void tuneSanitize(Tune &t) {
 }
 
 void visionSanitize(VisionCfg &v) {
+  v.hueMin = constrain(v.hueMin,0.0f,359.0f);
+  v.hueMax = constrain(v.hueMax,v.hueMin,360.0f);
+  v.saturation = constrain(v.saturation,0.0f,1.0f);
+  v.value = constrain(v.value,0.0f,1.0f);
   v.stopPct  = constrain(v.stopPct, 10.0f, 95.0f);
   v.minPct   = constrain(v.minPct, 0.1f, v.stopPct - 5.0f);
   v.slowPct  = constrain(v.slowPct, v.minPct + 1.0f, v.stopPct);
@@ -40,6 +44,11 @@ void settingsLoad(Config &c) {
   c.port    = p.getUShort("port", 4210);
   if (c.port < 1024) c.port = 4210;                 // recover from a bad saved value
   c.pollSec = constrain((int)p.getUShort("poll", 10), 1, 3600);
+  c.camera.locked = p.getBool("cam_lock", false);
+  c.camera.exposure = constrain(p.getUShort("cam_exp",300),0,1200);
+  c.camera.gain = constrain(p.getUChar("cam_gain",0),0,30);
+  c.camera.brightness = constrain(p.getChar("cam_bright",0),-2,2);
+  c.camera.whiteBalance = constrain(p.getUChar("cam_wb",1),1,4);
   c.tune.strength = p.getUChar("str", 45);
   c.tune.freq     = p.getFloat("freq", 2.5f);
   c.tune.bias     = p.getChar("bias", 0);
@@ -48,6 +57,8 @@ void settingsLoad(Config &c) {
   c.tune.reverse = p.getBool("reverse", false);
   tuneSanitize(c.tune);
   c.vision.fmax     = p.getFloat("vfmax", c.vision.fmax);
+  c.vision.hueMin = p.getFloat("vhmin",28); c.vision.hueMax = p.getFloat("vhmax",78);
+  c.vision.saturation = p.getFloat("vsat",.35f); c.vision.value = p.getFloat("vval",.25f);
   c.vision.fmin     = p.getFloat("vfmin", c.vision.fmin);
   c.vision.stopPct  = p.getFloat("vstop", c.vision.stopPct);
   c.vision.minPct   = p.getFloat("vmin", c.vision.minPct);
@@ -93,6 +104,11 @@ void settingsSave(const Config &c) {
   p.putString("mask", c.mask);
   p.putUShort("port", c.port);
   p.putUShort("poll", c.pollSec);
+  p.putBool("cam_lock", c.camera.locked);
+  p.putUShort("cam_exp", c.camera.exposure);
+  p.putUChar("cam_gain", c.camera.gain);
+  p.putChar("cam_bright", c.camera.brightness);
+  p.putUChar("cam_wb", c.camera.whiteBalance);
   p.putUChar("str", c.tune.strength);
   p.putFloat("freq", c.tune.freq);
   p.putChar("bias", c.tune.bias);
@@ -100,6 +116,8 @@ void settingsSave(const Config &c) {
   p.putChar("trim", c.tune.trim);
   p.putBool("reverse", c.tune.reverse);
   p.putFloat("vfmax", c.vision.fmax);
+  p.putFloat("vhmin",c.vision.hueMin); p.putFloat("vhmax",c.vision.hueMax);
+  p.putFloat("vsat",c.vision.saturation); p.putFloat("vval",c.vision.value);
   p.putFloat("vfmin", c.vision.fmin);
   p.putFloat("vstop", c.vision.stopPct);
   p.putFloat("vmin", c.vision.minPct);

@@ -65,7 +65,7 @@ void captureTask(void *) {
     portENTER_CRITICAL(&infoMux);
     VisionCfg p = P;
     portEXIT_CRITICAL(&infoMux);
-    SquareFind::Result r = SquareFind::find(rgb565, B, p.minPct);
+    SquareFind::Result r = SquareFind::find(rgb565, B, p.minPct,p.hueMin,p.hueMax,p.saturation,p.value);
     uint32_t now = millis();
 
     if (r.found) {

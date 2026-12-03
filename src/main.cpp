@@ -28,6 +28,22 @@
 #include "portal.h"
 #include "vision.h"
 #include "tags.h"
+#include "camera_control.h"
+#include "ota_service.h"
+#include <esp_system.h>
+static uint32_t bootId = 0;
+static const char *resetName() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON: return "power_on";
+    case ESP_RST_SW: return "software";
+    case ESP_RST_PANIC: return "panic";
+    case ESP_RST_INT_WDT: case ESP_RST_TASK_WDT: case ESP_RST_WDT: return "watchdog";
+    case ESP_RST_BROWNOUT: return "brownout";
+    case ESP_RST_DEEPSLEEP: return "deep_sleep";
+    case ESP_RST_EXT: return "external";
+    default: return "other";
+  }
+}
 
 #if FLAPPER_LOG
 #define LOG(...) Serial.printf(__VA_ARGS__)
@@ -257,7 +273,7 @@ static bool enterCam(State s) {
   WiFi.setTxPower(WIFI_POWER_19_5dBm);
   bool ok = s == ST_TRACK ? Vision::begin(cfg.vision, visionTarget, camCmd)
                           : Tags::begin(cfg.tag, tagAction, camCmd);
-  if (ok) return true;
+  if (ok) { applyCameraControls(cfg.camera); return true; }
   WiFi.setTxPower(WIFI_POWER_11dBm);
   applyWifiPs();
   setCpuFrequencyMhz(80);
@@ -323,7 +339,9 @@ static String statusLine() {
            WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0,
            WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "-");
   String s(b);
+  s += Ota::status();
   s += String(" motion=") + Motor::intendedMotion();
+  s += " boot_id=" + String(bootId,HEX) + " reset=" + resetName() + " boot_button=ignored";
   s += " trim=" + String(cfg.tune.trim) + " reverse=" + String(cfg.tune.reverse ? 1 : 0);
   s += String(" control=") + (state == ST_TRACK ? "yellow" : state == ST_TAG ? "tag" : state == ST_BEACON ? "ble" : "manual");
   s += " target=" + String(targetBeacon) + " homing=" + homingStatus + " arrival=" + String(arrivalRssi, 1);
@@ -335,6 +353,8 @@ static String statusLine() {
     char t[96];
     snprintf(t, sizeof t, " area=%.1f%% tail=%.1fHz fps=%.0f seen=%u", i.areaPct, i.hz, i.fps, i.status);
     s += t;
+    s += " min="+String(cfg.vision.minPct)+" slow="+String(cfg.vision.slowPct)+" stop="+String(cfg.vision.stopPct)+" fmin="+String(cfg.vision.fmin)+" fmax="+String(cfg.vision.fmax);
+    s += " hue_min="+String(cfg.vision.hueMin)+" hue_max="+String(cfg.vision.hueMax)+" saturation="+String(cfg.vision.saturation)+" value="+String(cfg.vision.value);
   } else if (state == ST_TAG) {
     Tags::Info i = Tags::info();
     static const char *const act[] = {"stop", "flap", "left", "right"};
@@ -345,7 +365,10 @@ static String statusLine() {
       snprintf(t, sizeof t, "%sid%d@%.2fm(yaw%.0f)", k ? "," : "", i.tag[k].id, i.tag[k].dist, i.tag[k].yaw);
       s += t;
     }
+    s += " tagsize="+String(cfg.tag.size*100)+" taghold="+String(cfg.tag.holdMs)+" tagdecimate="+String(cfg.tag.decimate)+" tagturn="+String(cfg.tag.turnBias);
+    s += " tagmap="+String(cfg.tag.idFlap)+","+String(cfg.tag.idRight)+","+String(cfg.tag.idLeft)+","+String(cfg.tag.idStop);
   }
+  if (camMode(state)) s += " cam_lock="+String(cfg.camera.locked)+" cam_exp="+String(cfg.camera.exposure)+" cam_gain="+String(cfg.camera.gain)+" cam_bright="+String(cfg.camera.brightness)+" cam_wb="+String(cfg.camera.whiteBalance);
   return s;
 }
 
@@ -363,6 +386,18 @@ static String handle(String s) {
   String arg = sp < 0 ? "" : s.substring(sp + 1);
   arg.trim();
   float v = arg.toFloat();
+  if (cmd=="ota") { setState(ST_STANDBY); return Ota::begin(cfg); }
+  if (Ota::active && cmd!="status" && cmd!="standby" && cmd!="stop") return "err firmware upload active";
+  if (cmd == "camera") {
+    int locked, exposure, gain, brightness, wb; char extra;
+    if (sscanf(arg.c_str(),"%d %d %d %d %d %c",&locked,&exposure,&gain,&brightness,&wb,&extra)!=5 ||
+        locked<0 || locked>1 || exposure<0 || exposure>1200 || gain<0 || gain>30 || brightness<-2 || brightness>2 || wb<1 || wb>4)
+      return "err camera <lock 0|1> <exposure 0..1200> <gain 0..30> <brightness -2..2> <WB 1..4>";
+    if (!camMode(state)) return "err select a camera mode first";
+    CameraCfg candidate{bool(locked),uint16_t(exposure),uint8_t(gain),int8_t(brightness),uint8_t(wb)};
+    if (!applyCameraControls(candidate)) return "err sensor rejected settings";
+    cfg.camera=candidate; return "ok camera settings applied";
+  }
 
   if (cmd == "steering") {
     int trim, reverse; char extra;
@@ -474,7 +509,15 @@ static String handle(String s) {
   if (cmd == "taghold")     { cfg.tag.holdMs = (int)v; tagSanitize(cfg.tag); Tags::setParams(cfg.tag); return "ok hold " + String(cfg.tag.holdMs) + " ms"; }
   if (cmd == "tagdecimate") { cfg.tag.decimate = v; tagSanitize(cfg.tag); Tags::setParams(cfg.tag); return "ok decimate " + String(cfg.tag.decimate, 1); }
   if (cmd == "tagflip")     { cfg.tag.vflip = v != 0; Tags::setParams(cfg.tag); return String("ok vflip ") + (cfg.tag.vflip ? "on" : "off"); }
-  // --- yellow square mode: only the size limits are adjustable (everything else is automatic) ---
+  if (cmd == "yellowcolor") {
+    float lo,hi,sat,val; char extra;
+    if (sscanf(arg.c_str(),"%f %f %f %f %c",&lo,&hi,&sat,&val,&extra)!=4 ||
+        !isfinite(lo)||!isfinite(hi)||!isfinite(sat)||!isfinite(val)||lo<0||hi>360||lo>hi||sat<0||sat>1||val<0||val>1)
+      return "err yellowcolor hueMin hueMax saturation value";
+    cfg.vision.hueMin=lo; cfg.vision.hueMax=hi; cfg.vision.saturation=sat; cfg.vision.value=val;
+    Vision::setParams(cfg.vision); return "ok yellow color";
+  }
+  // --- yellow square size and speed limits ---
   if (cmd == "selftest") {                                    // run the square detector on synthetic images
     char b[420];
     bool ok = Vision::selfTest(b, sizeof b);
@@ -503,7 +546,10 @@ static String handle(String s) {
   if (cmd == "center") { cfg.tune.bias = 0;             tuneChanged(); return "ok bias 0"; }
   if (cmd == "strength") { cfg.tune.strength = (int)v;  tuneChanged(); return "ok strength " + String(cfg.tune.strength); }
   if (cmd == "freq")     { cfg.tune.freq = v;           tuneChanged(); return "ok freq " + String(cfg.tune.freq, 1); }
-  if (cmd == "mode")     { cfg.tune.biasMode = arg.startsWith("amp") ? 1 : 0; tuneChanged(); return "ok mode " + arg; }
+  if (cmd == "mode") {
+    if (arg != "amp" && arg != "time") return "err mode time|amp";
+    cfg.tune.biasMode = arg == "amp" ? 1 : 0; tuneChanged(); return "ok mode " + arg;
+  }
   if (cmd == "poll")     { cfg.pollSec = constrain((int)v, 1, 3600); return "ok poll " + String(cfg.pollSec); }
   if (cmd == "ps")       { psLevel = constrain((int)v, 0, 2); applyWifiPs(); return "ok ps " + String(psLevel); }
   if (cmd == "status")   return statusLine();
@@ -597,6 +643,8 @@ static bool bootButtonPressed() {
 }
 
 void setup() {
+  bootId = esp_random();
+  const bool updatedBoot = Ota::safeBoot();
   esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
   Motor::begin();
 
@@ -631,12 +679,15 @@ void setup() {
   startUdp();
   enablePowerSave();
   // After a power-up (not a deep-sleep poll) start the saved mode: 0 standby, 1 yellow tracking, 2 AprilTag.
-  if (!timerWake && state == ST_STANDBY && cfg.bootState &&
+  const bool faultReset = esp_reset_reason()==ESP_RST_PANIC || esp_reset_reason()==ESP_RST_BROWNOUT ||
+    esp_reset_reason()==ESP_RST_TASK_WDT || esp_reset_reason()==ESP_RST_INT_WDT || esp_reset_reason()==ESP_RST_WDT;
+  if (!timerWake && !faultReset && !updatedBoot && state == ST_STANDBY && cfg.bootState &&
       !setState(cfg.bootState == 2 ? ST_TAG : ST_TRACK)) LOG("boot mode failed to start\n");
   LOG("%s\n", statusLine().c_str());
 }
 
 void loop() {
+  Ota::loop();
   if (Portal::active()) {
     if (Portal::loop()) goSleep();                      // nobody configured it: back to low power, retry later
     Motor::service();
@@ -645,6 +696,7 @@ void loop() {
   }
 
   uint32_t w = Motor::msToNext();
+  if (Ota::active) w = min(w,(uint32_t)5);
   if (remoteDrive || state == ST_BEACON || camMode(state)) w = min(w, (uint32_t)50);
   Cmd c;
   // Blocks (and lets the CPU light-sleep) until a packet arrives or the next stroke edge.
