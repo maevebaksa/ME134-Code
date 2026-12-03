@@ -13,6 +13,13 @@ TARGETS = {'fish-xiao-s3':('xiao_esp32s3',9), 'beacon-wroom32e':('esp32_wroom32e
            'beacon-c6':('xiao_esp32c6_beacon',13)}
 
 
+def build_progress(stage,elapsed,quiet,line):
+    line=re.sub(r'\x1b\[[0-9;]*[A-Za-z]','',line).strip()
+    clock=f'{int(elapsed)//60}:{int(elapsed)%60:02d}'
+    idle=f' · no output {int(quiet)}s' if quiet>=10 else ''
+    return f'{stage} {clock}{idle}'+(' · '+line[-100:] if line else '')
+
+
 def fields(reply): return dict(p.split('=',1) for p in reply.split() if '=' in p)
 
 
@@ -41,23 +48,34 @@ def install_firmware(ip,port,identity,mac,progress,cancel,repo=None):
     if identity is None:
         if not exchange(ip,port,'standby',timeout=2).startswith('ok'): raise ValueError('Fish did not confirm stop')
     logs=Path.home()/'.local/state/flapper'; logs.mkdir(parents=True,exist_ok=True)
-    def run(command):
+    def run(command,stage):
         with (logs/'firmware.log').open('a',encoding='utf-8') as log:
+            log.write('\n'+stage+'\n'); log.flush()
+            start_offset=log.tell()
             process=subprocess.Popen(command,cwd=repo,stdout=log,stderr=subprocess.STDOUT,
-                                     env={**os.environ,'PYTHONUTF8':'1','PYTHONIOENCODING':'utf-8'})
-            deadline=time.monotonic()+1800
-            while process.poll() is None:
-                if cancel.wait(.2) or time.monotonic()>deadline:
-                    process.terminate()
-                    try: process.wait(5)
-                    except subprocess.TimeoutExpired: process.kill(); process.wait()
-                    raise ValueError('Firmware build cancelled or timed out')
+                                     env={**os.environ,'PYTHONUTF8':'1','PYTHONIOENCODING':'utf-8','PYTHONUNBUFFERED':'1'})
+            started=time.monotonic(); last_output=started; last_report=0; line=''
+            with (logs/'firmware.log').open('r',encoding='utf-8',errors='replace') as reader:
+                reader.seek(start_offset)
+                while process.poll() is None:
+                    now=time.monotonic(); chunk=reader.read(65536)
+                    if chunk:
+                        lines=[x.strip() for x in chunk.splitlines() if x.strip()]
+                        if lines: line=lines[-1]
+                        last_output=now
+                    if now-last_report>=1:
+                        progress(build_progress(stage,now-started,now-last_output,line)); last_report=now
+                    if cancel.wait(.2) or now-started>1800:
+                        process.terminate()
+                        try: process.wait(5)
+                        except subprocess.TimeoutExpired: process.kill(); process.wait()
+                        raise ValueError('Firmware build cancelled or timed out')
             if process.returncode: raise ValueError('Firmware build failed; see ~/.local/state/flapper/firmware.log')
     progress('Preparing firmware…')
     if importlib.util.find_spec('platformio') is None:
-        run([sys.executable,'-m','pip','install','platformio==6.2.0'])
+        run([sys.executable,'-m','pip','install','platformio==6.2.0'],'Installing PlatformIO')
     environment=TARGETS[target][0]
-    run([sys.executable,'-m','platformio','run','-e',environment,'-j','2'])
+    run([sys.executable,'-m','platformio','run','-e',environment,'-j','2'],'Building firmware')
     image=(repo/'.pio/build'/environment/'firmware.bin').read_bytes(); validate_image(image,target)
     if cancel.is_set(): raise ValueError('Update cancelled')
     # Recheck identity after the potentially long build, then arm the short upload window.

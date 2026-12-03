@@ -10,6 +10,11 @@ from deck_native_core import boost_beacon, set_beacon_power
 
 
 class FirmwareTests(unittest.TestCase):
+    def test_progress_shows_elapsed_step_and_output_silence(self):
+        self.assertEqual(fw.build_progress('Building firmware',65,2,'Compiling main.cpp'),
+                         'Building firmware 1:05 · Compiling main.cpp')
+        self.assertIn('no output 15s',fw.build_progress('Building firmware',70,15,'Linking'))
+        self.assertNotIn('\x1b',fw.build_progress('Building',1,0,'\x1b[32mDownload\x1b[0m'))
     def image(self,target):
         data=bytearray(512); data[0]=0xE9; data[12:14]=fw.TARGETS[target][1].to_bytes(2,'little')
         data.extend(('flapper-target='+target).encode()); return bytes(data)
