@@ -25,6 +25,19 @@ class FakePad:
 
 
 class NativeUITests(unittest.TestCase):
+    def test_power_buttons_save_and_rearm_at_neutral(self):
+        w=self.w; w.tick(); w.gamepad.state=(0.,-.58,set(),True); w.tick()
+        w.power_modes['frequency'].click()
+        self.assertEqual(w.link.calls[-1],'standby')
+        w.last_move=0; w.tick(); self.assertEqual(w.link.calls[-1],'standby')
+        w.gamepad.state=(0.,0.,set(),True); w.tick()
+        w.gamepad.state=(0.,-.58,set(),True); w.last_move=0; w.tick()
+        self.assertEqual(w.link.calls[-1],'drive 45 1.2 0')
+        import json
+        self.assertEqual(json.loads((Path(self.temp.name)/'native.json').read_text())['power_mode'],'frequency')
+        w.mode='yellow'; w.show_mode()
+        self.assertFalse(w.power_modes['frequency'].isVisible())
+
     @classmethod
     def setUpClass(cls): cls.app=QApplication.instance() or QApplication([])
 

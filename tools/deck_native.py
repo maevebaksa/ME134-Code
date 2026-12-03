@@ -473,6 +473,13 @@ class Flapper(QWidget):
             b = button(title,lambda c=command:self.set_steering_mode(c)); b.setCheckable(True)
             self.steering_modes[command]=b; steering_row.addWidget(b)
         box.addLayout(steering_row)
+        self.power_mode=self.prefs.get('power_mode','strength')
+        if self.power_mode not in ('strength','frequency'): self.power_mode='strength'
+        self.power_modes={}; power_row=QHBoxLayout(); self.power_label=label('Power','muted'); power_row.addWidget(self.power_label)
+        for title,mode in [('Strength','strength'),('Frequency','frequency')]:
+            b=button(title,lambda m=mode:self.set_power_mode(m)); b.setCheckable(True); b.setChecked(mode==self.power_mode)
+            self.power_modes[mode]=b; power_row.addWidget(b)
+        box.addLayout(power_row)
         self.camera_settings_button=button('Camera',self.camera_dialog)
         self.detection_button=button('Detection',self.detection_dialog)
         box.addLayout(row(self.camera_settings_button,self.detection_button))
@@ -547,6 +554,8 @@ class Flapper(QWidget):
         self.visual.setCurrentIndex(0 if manual else 2 if self.mode == 'ble' else 1)
         for b in self.steering_modes.values(): b.setVisible(manual)
         self.steering_label.setVisible(manual)
+        self.power_label.setVisible(manual)
+        for b in self.power_modes.values(): b.setVisible(manual)
         camera=self.mode in ('tag','yellow')
         self.camera_settings_button.setVisible(camera); self.detection_button.setVisible(camera); self.vision_info.setVisible(camera)
 
@@ -657,7 +666,7 @@ class Flapper(QWidget):
         if self.touch[2]: x,y = self.touch[:2]
         if not self.touch[2]: self.pad.x, self.pad.y = x,y; self.pad.update()
         allowed = online and self.active and not dialog and not self.overlays and self.page == 0 and self.mode == 'manual' and not self.updating and not self.calibrating
-        command = self.intent.sample(x,y,gp_swim or self.swim_held,allowed,self.strength.value(),self.frequency.value()/10)
+        command = self.intent.sample(x,y,gp_swim or self.swim_held,allowed,self.strength.value(),self.frequency.value()/10,self.power_mode)
         if command and (command == 'standby' or now-self.last_move > .12):
             self.link.movement(command); self.last_move = now
         self.render_beacons(); self.pool_map.update(); self.drive_map.update()
@@ -687,6 +696,13 @@ class Flapper(QWidget):
         if not self.connected or self.updating: self.message('Connect the fish first'); return
         self.stop(); self.link.command('mode '+mode,transition=False); self.link.command('save',transition=False)
         for key,b in self.steering_modes.items(): b.setChecked(key==mode)
+
+    def set_power_mode(self,mode):
+        if self.updating or mode not in self.power_modes: return
+        if self.intent.was_driving: self.stop()
+        self.intent.reset(); self.swim_held=False; self.touch=(0.,0.,False)
+        self.power_mode=mode; self.prefs['power_mode']=mode; self.save()
+        for key,b in self.power_modes.items(): b.setChecked(key==mode)
 
     def app_state(self, state):
         self.active = state == Qt.ApplicationActive

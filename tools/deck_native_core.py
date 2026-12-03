@@ -114,7 +114,7 @@ class DriveIntent:
         self.armed = False
         self.was_driving = False
 
-    def sample(self, x, y, swim, allowed, strength, frequency):
+    def sample(self, x, y, swim, allowed, strength, frequency, power_mode='strength'):
         neutral = abs(x) < .16 and abs(y) < .16 and not swim
         if not allowed:
             self.armed = False
@@ -125,7 +125,10 @@ class DriveIntent:
         if moving:
             bias = 0 if abs(x) < .16 else round(max(-1, min(1, x))*100)
             self.was_driving = True
-            return f'drive {round(strength*min(1, throttle))} {frequency:.1f} {bias}'
+            power=min(1,throttle)
+            output_strength=round(strength*power) if power_mode=='strength' else strength
+            output_frequency=max(.2,frequency*power) if power_mode=='frequency' else frequency
+            return f'drive {output_strength} {output_frequency:.1f} {bias}'
         if self.was_driving:
             self.was_driving = False
             return 'standby'

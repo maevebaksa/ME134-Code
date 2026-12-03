@@ -27,7 +27,9 @@ bool Beacons::begin() {
     scan->setScanCallbacks(&callbacks, true);
     scan->setActiveScan(false);
     scan->setInterval(100);
-    scan->setWindow(50);
+    // Listen for the entire requested scan interval; Wi-Fi coexistence still
+    // arbitrates the shared radio. TX power does not increase RX sensitivity.
+    scan->setWindow(100);
     scan->setMaxResults(0);
     initialized = true;
   }

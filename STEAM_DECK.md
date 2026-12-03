@@ -434,6 +434,25 @@ an already OTA-capable fish is fixed by updating the Deck app alone.
 Top navigation and Stop remain accessible over in-place panels. Selecting a tab
 closes the panel, and buttons handle touch directly as well as mouse input.
 
+Manual mode has **Power → Strength / Frequency** beside the steering controls.
+Stick deflection scales the selected quantity up to its slider value; the other
+quantity stays fixed. Frequency has a 0.2 Hz minimum while moving. Neutral stops,
+and A/Swim uses the full slider values. Changing power mode stops motion and
+requires the stick to return to neutral. The choice is saved on the Deck.
+
+BLE passive scanning now requests a 100 ms window in each 100 ms interval instead
+of a 50 ms window. This increases listening opportunity, not receiver gain;
+Wi-Fi/BLE coexistence still shares the radio. Beacon transmit power remains
+adjustable up to +9 dBm. Navigation freshness limits and display-only RSSI holding
+remain separate.
+
+A separate fish control-loop guard records the last operation if the loop stops
+progressing for 20 seconds, disables the motor driver, and restarts in standby.
+It is suspended during firmware uploads. This provides recovery and evidence for
+the observed Yellow-mode stall; it does not establish the original blocking call
+or prove that the underlying hang is eliminated. The new log contains
+`control stalled stage=...` followed by `recovered control stall; standby`.
+
 AprilTag preview encoding is capped at five frames per second and releases the
 camera buffer before JPEG encoding. Detection remains VGA; hardware logs are
 needed to establish the cause of any remaining disconnects.

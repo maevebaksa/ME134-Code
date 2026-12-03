@@ -32,6 +32,25 @@
 #include "diagnostics.h"
 #include "ota_service.h"
 #include <esp_system.h>
+#include <atomic>
+#include <driver/gpio.h>
+// Separate from the camera task: a live capture task must not hide a stalled
+// control loop. Retain the recovery reason and start stopped after recovery.
+RTC_NOINIT_ATTR static uint32_t controlStallReset;
+static constexpr uint32_t CONTROL_STALL_MAGIC=0x4353544c;
+static std::atomic<uint32_t> controlBeat{0};
+static std::atomic<bool> controlWatch{false};
+static std::atomic<const char *> controlStage{"startup"};
+static void controlGuard(void *) {
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(500));
+    if (!controlWatch.load() || uint32_t(millis()-controlBeat.load())<20000) continue;
+    gpio_set_level((gpio_num_t)D9,0); // disable motor driver without taking LEDC locks
+    controlStallReset=CONTROL_STALL_MAGIC;
+    Diag::event("control stalled stage=%s; restarting stopped",controlStage.load());
+    ESP.restart();
+  }
+}
 static uint32_t bootId = 0;
 static const char *resetName() {
   switch (esp_reset_reason()) {
@@ -252,6 +271,7 @@ static void visionTarget(float hz) { postInternal(1, hz); }
 static void tagAction(int act) { postInternal(2, act); }
 
 static void applyVisionHz(float hz) {
+  controlStage="yellow motor";
   if (state != ST_TRACK) return;
   cameraAt = millis();
   if (hz <= 0) { Motor::flapStop(); return; }
@@ -409,6 +429,7 @@ static String handle(String s) {
       return "err camera <lock 0|1> <exposure 0..1200> <gain 0..30> <brightness -2..2> <WB 1..4>";
     if (!camMode(state)) return "err select a camera mode first";
     CameraCfg candidate{bool(locked),uint16_t(exposure),uint8_t(gain),int8_t(brightness),uint8_t(wb)};
+    controlStage="camera settings";
     if (!applyCameraControls(candidate)) { Diag::event("camera control rejected"); return "err sensor rejected settings"; }
     Diag::event("camera lock=%d exposure=%d gain=%d brightness=%d wb=%d",locked,exposure,gain,brightness,wb);
     cfg.camera=candidate; return "ok camera settings applied";
@@ -537,6 +558,7 @@ static String handle(String s) {
     Vision::setParams(cfg.vision); return "ok yellow color";
   }
   if (cmd=="yellowmirror" || cmd=="yellowflip") {
+    controlStage="yellow orientation";
     if (arg!="0" && arg!="1") return "err orientation 0|1";
     if (cmd=="yellowmirror") cfg.vision.hmirror=arg=="1"; else cfg.vision.vflip=arg=="1";
     Vision::setParams(cfg.vision); return "ok "+cmd+" "+arg;
@@ -592,6 +614,7 @@ static String portalHook(const String &c) {
 }
 
 static void reply(const Cmd &c, const String &r) {
+  controlStage="UDP reply";
   size_t n = udp.writeTo((const uint8_t *)r.c_str(), r.length(), c.ip, c.port);
   if (n!=r.length()) Diag::event("UDP reply short bytes=%u expected=%u",(unsigned)n,(unsigned)r.length());
 }
@@ -668,6 +691,9 @@ static bool bootButtonPressed() {
 void setup() {
   bootId = esp_random();
   Diag::begin(bootId,resetName());
+  const bool stalledBoot=controlStallReset==CONTROL_STALL_MAGIC;
+  controlStallReset=0;
+  if (stalledBoot) Diag::event("recovered control stall; standby");
   WiFi.onEvent([](arduino_event_id_t event,arduino_event_info_t info) {
     if (event==ARDUINO_EVENT_WIFI_STA_DISCONNECTED) Diag::event("wifi disconnected reason=%u",info.wifi_sta_disconnected.reason);
     if (event==ARDUINO_EVENT_WIFI_STA_GOT_IP) Diag::event("wifi connected");
@@ -709,9 +735,11 @@ void setup() {
   // After a power-up (not a deep-sleep poll) start the saved mode: 0 standby, 1 yellow tracking, 2 AprilTag.
   const bool faultReset = esp_reset_reason()==ESP_RST_PANIC || esp_reset_reason()==ESP_RST_BROWNOUT ||
     esp_reset_reason()==ESP_RST_TASK_WDT || esp_reset_reason()==ESP_RST_INT_WDT || esp_reset_reason()==ESP_RST_WDT;
-  if (!timerWake && !faultReset && !updatedBoot && state == ST_STANDBY && cfg.bootState &&
+  if (!timerWake && !faultReset && !updatedBoot && !stalledBoot && state == ST_STANDBY && cfg.bootState &&
       !setState(cfg.bootState == 2 ? ST_TAG : ST_TRACK)) LOG("boot mode failed to start\n");
   LOG("%s\n", statusLine().c_str());
+  if (xTaskCreatePinnedToCore(controlGuard,"controlGuard",3072,nullptr,2,nullptr,0)!=pdPASS)
+    Diag::event("control guard allocation failed");
 }
 
 static void serialDiagnostics() {
@@ -745,9 +773,11 @@ static void serialDiagnostics() {
 }
 
 void loop() {
+  controlBeat=millis(); controlWatch=!Ota::active; controlStage="USB diagnostics";
   serialDiagnostics();
+  controlStage="heartbeat";
   Diag::heartbeat(state==ST_TAG ? "tag" : state==ST_TRACK ? "yellow" : "other");
-  Ota::loop();
+  controlStage="OTA"; controlWatch=!Ota::active; Ota::loop();
   if (Portal::active()) {
     if (Portal::loop()) goSleep();                      // nobody configured it: back to low power, retry later
     Motor::service();
@@ -764,7 +794,11 @@ void loop() {
   Cmd c;
   // Blocks (and lets the CPU light-sleep) until a packet arrives or the next stroke edge.
   // (idle wake-up every 10 s only to check the Wi-Fi link)
-  if (xQueueReceive(q, &c, w == UINT32_MAX ? pdMS_TO_TICKS(10000) : pdMS_TO_TICKS(w)) == pdTRUE) process(c);
+  controlStage="queue wait";
+  if (xQueueReceive(q, &c, w == UINT32_MAX ? pdMS_TO_TICKS(10000) : pdMS_TO_TICKS(w)) == pdTRUE) {
+    controlStage="command"; process(c);
+  }
+  controlStage="Wi-Fi check";
   checkLink();
   if (remoteDrive && millis() - driveAt > 750) setState(ST_STANDBY);
   if (camMode(state) && millis() - cameraAt > (state == ST_TRACK ? 1000u : (uint32_t)cfg.tag.holdMs)) Motor::flapStop();
@@ -794,5 +828,5 @@ void loop() {
       }
     }
   }
-  Motor::service();
+  controlStage="motor service"; Motor::service();
 }

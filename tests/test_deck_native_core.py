@@ -10,6 +10,17 @@ from deck_server import DEFAULT_LAYOUT
 
 
 class NativeCoreTests(unittest.TestCase):
+    def test_analog_power_modes_and_neutral_stop(self):
+        for mode,expected in [('strength','drive 40 4.0 0'),('frequency','drive 80 2.0 0')]:
+            d=DriveIntent(); d.sample(0,0,False,True,80,4,mode)
+            self.assertEqual(d.sample(0,-.58,False,True,80,4,mode),expected)
+            self.assertEqual(d.sample(0,-1,False,True,80,4,mode),'drive 80 4.0 0')
+            self.assertEqual(d.sample(0,0,False,True,80,4,mode),'standby')
+            self.assertEqual(d.sample(0,0,True,True,80,4,mode),'drive 80 4.0 0')
+            self.assertEqual(d.sample(0,0,False,True,80,4,mode),'standby')
+        d=DriveIntent(); d.sample(0,0,False,True,80,4,'frequency')
+        self.assertEqual(d.sample(1,0,False,True,80,4,'frequency'),'drive 80 4.0 100')
+
     def test_mode_switch_has_time_for_camera_teardown(self):
         done=threading.Event(); seen=[]
         def transport(ip,port,command,timeout):
