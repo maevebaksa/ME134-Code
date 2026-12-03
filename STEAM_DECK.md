@@ -369,6 +369,44 @@ rejected upload does not activate the incomplete image. If DHCP changes the addr
 use Find again. Physical OTA, radio range, and camera endurance still need hardware
 verification.
 
+### Fish camera diagnostics
+
+**Update app** works without a connected fish, including when an old fish IP is
+saved. An active, recently responding fish is stopped before the app updates.
+
+**Settings → Save fish logs** records 30 seconds of read-only UDP diagnostics while
+you reproduce a problem. Logs are saved under the Deck app's configuration directory
+in `logs/`; the completed message shows the full path. This requires the diagnostic
+fish firmware. Firmware builds now show their current output, elapsed time, and
+time since the last output instead of staying on “Preparing firmware.”
+
+For direct collection from a computer on the same network:
+
+```sh
+python tools/fish_logs.py 192.168.8.172 --seconds 60 --output fish-diagnostics.local.log
+```
+
+UDP `diag` returns capture/decode/encode/publish/HTTP counters, uptime, Wi-Fi status,
+and heap/PSRAM measurements. `logs 0` starts a paginated event read; use the returned
+`next` cursor in the next `logs <cursor>` request. Each reply contains at most six
+events and stays below 1200 bytes. Reads bypass the motor-command queue, so they
+can respond during slow camera-mode teardown. They do not change the control mode.
+
+The fish keeps the latest 32 events in RTC memory, preserving them across supported
+warm resets and deep sleep. Power loss can erase them. Reset causes, camera mode
+changes, initialization failures, capture timeouts, bad frames, JPEG failures,
+HTTP send failures, memory pressure measurements, and task stack headroom are
+recorded. Repeated errors are rate limited; counters retain their full totals for
+the current boot. No Wi-Fi passwords or raw command payloads are stored in this history.
+
+Over USB serial at 115200 baud, `diag`, `logs <cursor>`, and `status` provide the
+same diagnostic information. `standby` stops the fish; other control commands
+remain on UDP. USB reads require a monitor that asserts DTR.
+
+AprilTag preview encoding is capped at five frames per second and releases the
+camera buffer before JPEG encoding. Detection remains VGA; hardware logs are
+needed to establish the cause of any remaining disconnects.
+
 ```sh
 python -m pip install -r tools/deck-requirements.txt
 python -m unittest discover -s tests -v

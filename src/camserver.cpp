@@ -1,4 +1,5 @@
 #include "camserver.h"
+#include "diagnostics.h"
 #include <esp_http_server.h>
 
 #if FLAPPER_LOG
@@ -82,11 +83,15 @@ esp_err_t captureH(httpd_req_t *req) {
   httpd_resp_set_hdr(req,"X-Frame-Age-Ms",age);
   httpd_resp_set_hdr(req,"X-Frame-Sequence",sequence);
   if (!len) {
+    Diag::count(Diag::HttpFail); DIAG_EVERY(5000,"capture HTTP no fresh JPEG seq=%lu",(unsigned long)seq);
     httpd_resp_set_status(req,"503 Service Unavailable");
     httpd_resp_set_hdr(req,"Retry-After","1");
     return httpd_resp_send(req,"Camera warming up",HTTPD_RESP_USE_STRLEN);
   }
-  return httpd_resp_send(req, (const char *)capBuf, len);
+  esp_err_t result=httpd_resp_send(req, (const char *)capBuf, len);
+  Diag::count(result==ESP_OK ? Diag::HttpOK : Diag::HttpFail);
+  if (result!=ESP_OK) { DIAG_EVERY(5000,"capture HTTP send error=%d bytes=%u",int(result),(unsigned)len); }
+  return result;
 }
 
 // Clients that ask for /stream on port 80 are sent to the stream server on port 81.
@@ -138,6 +143,7 @@ void streamTask(void *p) {
     if (res == ESP_OK) res = httpd_resp_send_chunk(req, (const char *)buf, len);
   }
   nViewers--;
+  if (res!=ESP_OK) { Diag::count(Diag::HttpFail); DIAG_EVERY(5000,"stream HTTP send error=%d",int(res)); }
   free(buf);
   httpd_resp_send_chunk(req, nullptr, 0);
   httpd_req_async_handler_complete(req);
@@ -199,6 +205,7 @@ bool CamServer::start(const char *page, StatusFn status, CmdFn cmd) {
   capBuf = (uint8_t *)ps_malloc(JPG_MAX);
   mtx = xSemaphoreCreateMutex();
   if (!jpg || !capBuf || !mtx) {
+    Diag::event("camera HTTP buffers failed heap=%u psram=%u",ESP.getFreeHeap(),ESP.getFreePsram());
     free(jpg); free(capBuf); jpg = capBuf = nullptr;
     if (mtx) { vSemaphoreDelete(mtx); mtx = nullptr; }
     return false;
@@ -230,7 +237,7 @@ bool CamServer::start(const char *page, StatusFn status, CmdFn cmd) {
   c.lru_purge_enable = true;                  // if sockets run out, drop the least recently used (a dead viewer)
   c.send_wait_timeout = 3;                    // a stalled viewer is cut off after 3 s instead of 5
   if (httpd_start(&strm, &c) == ESP_OK) reg(strm, "/stream", streamH);
-  if (!ctl || !strm) { CamServer::stop(); return false; }
+  if (!ctl || !strm) { Diag::event("camera HTTP server start failed"); CamServer::stop(); return false; }
   return true;
 }
 
@@ -254,12 +261,14 @@ bool CamServer::running() { return up; }
 int CamServer::viewers() { return nViewers + ((lastCaptureMs && (millis() - lastCaptureMs) < 2500) ? 1 : 0); }
 
 void CamServer::publish(const uint8_t *data, size_t len) {
-  if (!up || !mtx || len > JPG_MAX) return;
+  if (!up || !mtx) return;
+  if (len > JPG_MAX) { Diag::count(Diag::PublishDrop); DIAG_EVERY(5000,"JPEG exceeds buffer bytes=%u",(unsigned)len); return; }
   if (xSemaphoreTake(mtx, pdMS_TO_TICKS(50))) {
     memcpy(jpg, data, len);
     jpgLen = len;
     frameAt = millis();
     seq++;
     xSemaphoreGive(mtx);
-  }
+    Diag::count(Diag::PublishOK);
+  } else { Diag::count(Diag::PublishDrop); DIAG_EVERY(5000,"JPEG publish mutex timeout"); }
 }

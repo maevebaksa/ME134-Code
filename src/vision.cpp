@@ -1,5 +1,6 @@
 #include "vision.h"
 #include "camserver.h"
+#include "diagnostics.h"
 #include "squarefind.h"
 #include <Arduino.h>
 #include <esp_camera.h>
@@ -47,7 +48,8 @@ void captureTask(void *) {
 
   while (running) {
     camera_fb_t *fb = esp_camera_fb_get();
-    if (!fb) { vTaskDelay(pdMS_TO_TICKS(20)); continue; }
+    if (!fb) { Diag::count(Diag::CaptureFail); DIAG_EVERY(5000,"yellow capture timeout"); vTaskDelay(pdMS_TO_TICKS(20)); continue; }
+    Diag::count(Diag::CaptureOK);
 
     CamServer::publish(fb->buf, fb->len);
     // jpg2rgb565 uses native little-endian words; SquareFind consumes high byte first.
@@ -60,7 +62,8 @@ void captureTask(void *) {
     esp_jpeg_image_output_t output = {};
     bool ok = esp_jpeg_decode(&decode, &output) == ESP_OK && output.width == W && output.height == H;
     esp_camera_fb_return(fb);
-    if (!ok) continue;
+    if (!ok) { Diag::count(Diag::DecodeFail); DIAG_EVERY(5000,"yellow JPEG decode failed size=%ux%u",(unsigned)output.width,(unsigned)output.height); vTaskDelay(1); continue; }
+    DIAG_EVERY(10000,"yellow capture stack=%u",(unsigned)uxTaskGetStackHighWaterMark(nullptr));
 
     portENTER_CRITICAL(&infoMux);
     VisionCfg p = P;
@@ -201,7 +204,7 @@ bool Vision::begin(const VisionCfg &cfg, TargetCb cb, CamServer::CmdFn cmd) {
   c.grab_mode = CAMERA_GRAB_LATEST;
 
   esp_err_t e = esp_camera_init(&c);
-  if (e != ESP_OK) { LOG("vision: camera init failed 0x%x\n", e); freeBuffers(); return false; }
+  if (e != ESP_OK) { Diag::event("yellow camera init error=0x%x",e); freeBuffers(); return false; }
 
   // Stock automatic settings (auto exposure, gain and white balance) give the normal, clean picture.
   // Detection handles tint and brightness itself; nothing here fights the sensor.
@@ -221,21 +224,25 @@ bool Vision::begin(const VisionCfg &cfg, TargetCb cb, CamServer::CmdFn cmd) {
   running = true;
   taskDone = false;
   if (xTaskCreatePinnedToCore(captureTask, "vision", 8192, nullptr, 1, nullptr, 1) != pdPASS) {
+    Diag::event("yellow capture task allocation failed");
     running = false; taskDone = true;
     CamServer::stop(); esp_camera_deinit(); freeBuffers(); return false;
   }
   LOG("vision: running, video at http://<ip>/\n");
+  Diag::event("yellow camera started");
   return true;
 }
 
 void Vision::end() {
   if (!running) return;
   running = false;
+  Diag::event("yellow camera stopping");
   while (!taskDone) vTaskDelay(pdMS_TO_TICKS(20)); // never free memory while the worker still uses it
   CamServer::stop();
   esp_camera_deinit();
   freeBuffers();
   LOG("vision: stopped\n");
+  Diag::event("yellow camera stopped");
 }
 
 bool Vision::active() { return running; }

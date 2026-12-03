@@ -29,6 +29,7 @@
 #include "vision.h"
 #include "tags.h"
 #include "camera_control.h"
+#include "diagnostics.h"
 #include "ota_service.h"
 #include <esp_system.h>
 static uint32_t bootId = 0;
@@ -182,9 +183,16 @@ static void startUdp() {
     size_t n = min(p.length(), sizeof(c.text) - 1);
     memcpy(c.text, p.data(), n);
     c.text[n] = 0;
+    // Read-only diagnostics bypass the motor queue, including during a slow camera teardown.
+    if (!strcmp(c.text,"diag")) { p.print(Diag::summary()); return; }
+    if (!strcmp(c.text,"logs") || !strncmp(c.text,"logs ",5)) {
+      unsigned long cursor=0; char extra;
+      if (strlen(c.text)>4 && sscanf(c.text+5,"%lu %c",&cursor,&extra)!=1) { p.print("err logs <cursor>"); return; }
+      p.print(Diag::read(cursor)); return;
+    }
     c.ip = p.remoteIP();
     c.port = p.remotePort();
-    xQueueSend(q, &c, 0);
+    if (xQueueSend(q, &c, 0)!=pdTRUE) p.print("err command queue full");
   });
   udpUp = true;
 }
@@ -294,6 +302,7 @@ static void leaveCam(State s) {
 static bool setState(State s) {
   remoteDrive = false;
   if (s == state) return true;
+  Diag::event("mode %d -> %d",int(state),int(s));
   if (state == ST_FLAP) Motor::flapStop();
   if (state == ST_BEACON) { Motor::flapStop(); Beacons::end(); homingStatus = "idle"; }
   if (camMode(state)) leaveCam(state);
@@ -303,7 +312,7 @@ static bool setState(State s) {
     homingStatus = "waiting";
   }
   if (s == ST_FLAP) Motor::flapStart(cfg.tune);
-  if (camMode(s) && !enterCam(s)) { state = ST_STANDBY; return false; }
+  if (camMode(s) && !enterCam(s)) { Diag::event("camera start failed mode=%d",int(s)); state = ST_STANDBY; return false; }
   cameraAt = millis();
   state = s;
   return true;
@@ -386,6 +395,8 @@ static String handle(String s) {
   String arg = sp < 0 ? "" : s.substring(sp + 1);
   arg.trim();
   float v = arg.toFloat();
+  if (cmd=="diag") return Diag::summary();
+  if (cmd=="logs") return Diag::read(strtoul(arg.c_str(),nullptr,10));
   if (cmd=="ota") { setState(ST_STANDBY); return Ota::begin(cfg); }
   if (Ota::active && cmd!="status" && cmd!="standby" && cmd!="stop") return "err firmware upload active";
   if (cmd == "camera") {
@@ -395,7 +406,8 @@ static String handle(String s) {
       return "err camera <lock 0|1> <exposure 0..1200> <gain 0..30> <brightness -2..2> <WB 1..4>";
     if (!camMode(state)) return "err select a camera mode first";
     CameraCfg candidate{bool(locked),uint16_t(exposure),uint8_t(gain),int8_t(brightness),uint8_t(wb)};
-    if (!applyCameraControls(candidate)) return "err sensor rejected settings";
+    if (!applyCameraControls(candidate)) { Diag::event("camera control rejected"); return "err sensor rejected settings"; }
+    Diag::event("camera lock=%d exposure=%d gain=%d brightness=%d wb=%d",locked,exposure,gain,brightness,wb);
     cfg.camera=candidate; return "ok camera settings applied";
   }
 
@@ -644,6 +656,11 @@ static bool bootButtonPressed() {
 
 void setup() {
   bootId = esp_random();
+  Diag::begin(bootId,resetName());
+  WiFi.onEvent([](arduino_event_id_t event,arduino_event_info_t info) {
+    if (event==ARDUINO_EVENT_WIFI_STA_DISCONNECTED) Diag::event("wifi disconnected reason=%u",info.wifi_sta_disconnected.reason);
+    if (event==ARDUINO_EVENT_WIFI_STA_GOT_IP) Diag::event("wifi connected");
+  });
   const bool updatedBoot = Ota::safeBoot();
   esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
   Motor::begin();
@@ -686,7 +703,27 @@ void setup() {
   LOG("%s\n", statusLine().c_str());
 }
 
+static void serialDiagnostics() {
+#if FLAPPER_LOG
+  static char line[48]; static size_t used=0; static bool overflow=false;
+  for (unsigned budget=64;budget && Serial.available();budget--) {
+    char c=Serial.read(); if (c=='\r') continue;
+    if (c!='\n') { if (used<sizeof(line)-1) line[used++]=c; else overflow=true; continue; }
+    line[used]=0;
+    if (overflow) Serial.println("err command too long");
+    else if (!strcmp(line,"diag")) Serial.println(Diag::summary());
+    else if (!strcmp(line,"status")) Serial.println(statusLine());
+    else if (!strcmp(line,"standby")) { setState(ST_STANDBY); Serial.println("ok standby"); }
+    else if (!strcmp(line,"logs") || !strncmp(line,"logs ",5)) Serial.println(Diag::read(used>4 ? strtoul(line+5,nullptr,10) : 0));
+    else Serial.println("err USB supports status, diag, logs, standby");
+    used=0; overflow=false;
+  }
+#endif
+}
+
 void loop() {
+  serialDiagnostics();
+  Diag::heartbeat(state==ST_TAG ? "tag" : state==ST_TRACK ? "yellow" : "other");
   Ota::loop();
   if (Portal::active()) {
     if (Portal::loop()) goSleep();                      // nobody configured it: back to low power, retry later
@@ -696,6 +733,9 @@ void loop() {
   }
 
   uint32_t w = Motor::msToNext();
+#if FLAPPER_LOG
+  if (Serial) w=min(w,(uint32_t)25);
+#endif
   if (Ota::active) w = min(w,(uint32_t)5);
   if (remoteDrive || state == ST_BEACON || camMode(state)) w = min(w, (uint32_t)50);
   Cmd c;

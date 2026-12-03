@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, 
 from deck_native_core import DriveIntent, RobotLink, Telemetry, resize_beacons, write_json, boost_beacon
 from deck_native_core import BEACON_POWER_LEVELS, beacon_status, set_beacon_power
 from deck_firmware import install_firmware
+from fish_logs import collect as collect_fish_logs
 from deck_server import (DEFAULT_LAYOUT, PositionTracker, capture_calibration, discover,
                          exchange, fit_calibration, robot_address, update_controller, validate_layout)
 
@@ -402,7 +403,7 @@ class Flapper(QWidget):
         root.addLayout(navigation)
         self.pages = QStackedWidget(); root.addWidget(self.pages, 1)
         self.build_drive(); self.build_beacons(); self.build_settings()
-        self.notice = label('', 'notice'); self.notice.setMinimumHeight(24)
+        self.notice = label('', 'notice'); self.notice.setMinimumHeight(24); self.notice.setWordWrap(True)
         self.input_hint = label('D-pad Navigate    A Select    B Stop / Back', 'muted')
         footer = row(self.notice); footer.addStretch(); footer.addWidget(self.input_hint); root.addLayout(footer)
         self.set_page(0, initial=True)
@@ -488,7 +489,9 @@ class Flapper(QWidget):
         box.addLayout(row(self.ip, self.port)); box.addLayout(row(button('Connect', self.connect_robot, 'primary'), button('Find', self.find_fish)))
         self.poll = number(10, 1, 3600); box.addLayout(row(label('Wake interval · s'), self.poll))
         box.addLayout(row(button('Sleep', self.sleep_fish), button('Wake', self.wake_fish)))
-        box.addStretch(); box.addWidget(button('Controller', self.input_dialog)); box.addWidget(button('Advanced', self.advanced_dialog))
+        box.addStretch(); box.addWidget(button('Controller', self.input_dialog))
+        self.logs_button=button('Save fish logs',self.save_fish_logs)
+        box.addLayout(row(button('Advanced', self.advanced_dialog),self.logs_button))
         body.addWidget(left, 1)
         right, box = card(); box.addWidget(label('Steering', 'heading'))
         self.trim_label = label('Trim 0'); self.trim = MaterialSlider(Qt.Horizontal); self.trim.setRange(-50,50)
@@ -523,7 +526,8 @@ class Flapper(QWidget):
         else: self.nav[page].setFocus()
 
     def message(self, text):
-        self.notice.setText(text[:110])
+        self.notice.setText(text[:400]); self.notice.setToolTip(text)
+        self.input_hint.setVisible(len(text)<65)
 
     def connect_robot(self):
         try: ip = robot_address(self.ip.text().strip())
@@ -809,6 +813,15 @@ class Flapper(QWidget):
             self.updating=False; self.message(error or result)
         self.task(lambda:install_firmware(*endpoint,identity,address.get('mac',''),self.events.progress.emit,self.closing),done)
 
+    def save_fish_logs(self):
+        if not self.link.endpoint or self.updating: self.message('Connect the fish first; wait for any update to finish'); return
+        endpoint=self.link.endpoint; self.logs_button.setEnabled(False)
+        path=self.config_dir/'logs'/('fish-'+time.strftime('%Y%m%d-%H%M%S')+'.log')
+        self.message('Recording fish logs · 30s')
+        def done(result,error):
+            self.logs_button.setEnabled(True); self.message(error or 'Saved '+result)
+        self.task(lambda:collect_fish_logs(*endpoint,path,30,self.closing,self.events.progress.emit),done)
+
     def camera_dialog(self):
         f=self.telemetry.fields; d,box=self.dialog('Camera')
         locked=QCheckBox('Lock manual settings'); locked.setChecked(f.get('cam_lock')=='1'); box.addWidget(locked)
@@ -1007,7 +1020,7 @@ class Flapper(QWidget):
     def update_app(self):
         if self.updating: return
         self.updating = True; self.update_button.setEnabled(False); self.intent.reset(); self.swim_held = False
-        if self.link.endpoint:
+        if self.link.endpoint and self.connected and time.monotonic()-self.telemetry.received<2.5:
             self.message('Stopping fish…'); self.link.command('standby','update-stop')
             QTimer.singleShot(2000,self.check_update_stop)
         else: self.perform_update()

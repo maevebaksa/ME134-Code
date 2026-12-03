@@ -1,5 +1,6 @@
 #include "tags.h"
 #include "camserver.h"
+#include "diagnostics.h"
 #include <Arduino.h>
 #include <esp_camera.h>
 #include <esp_heap_caps.h>
@@ -57,6 +58,7 @@ void detectorTask(void *) {
   apriltag_family_t *tf = tag36h11_create();
   apriltag_detector_t *td = apriltag_detector_create();
   if (!tf || !td) {
+    Diag::event("tag detector allocation failed heap=%u",ESP.getFreeHeap());
     if (td) apriltag_detector_destroy(td);
     if (tf) tag36h11_destroy(tf);
     if (actionCb) actionCb(Tags::ACT_STOP);
@@ -94,6 +96,8 @@ void detectorTask(void *) {
     uint32_t t0 = millis();
     zarray_t *d = apriltag_detector_detect(td, &im);
     uint32_t dt = millis() - t0;
+    DIAG_EVERY(10000,"tag detect_ms=%lu stack=%u",(unsigned long)dt,(unsigned)uxTaskGetStackHighWaterMark(nullptr));
+    if (!d) { Diag::event("tag detector returned null"); workBusy=false; if (actionCb) actionCb(Tags::ACT_STOP); continue; }
 
     Tags::Info out;
     int n = zarray_size(d);
@@ -181,18 +185,23 @@ void detectorTask(void *) {
 // ---------------------------------------------------------------- capture task: video at full rate, detector fed when idle
 
 void captureTask(void *) {
+  uint32_t lastVideo=0;
   while (running) {
+    uint32_t captureAt=millis();
     camera_fb_t *fb = esp_camera_fb_get();
-    if (!fb) { vTaskDelay(pdMS_TO_TICKS(20)); continue; }
+    if (!fb) { Diag::count(Diag::CaptureFail); DIAG_EVERY(5000,"tag capture timeout ms=%lu",(unsigned long)(millis()-captureAt)); vTaskDelay(pdMS_TO_TICKS(20)); continue; }
+    Diag::count(Diag::CaptureOK);
 
     bool valid = fb->format == PIXFORMAT_GRAYSCALE && fb->width == W && fb->height == H && fb->len == (size_t)W * H;
+    if (!valid) { Diag::count(Diag::InvalidFrame); DIAG_EVERY(5000,"tag invalid frame fmt=%d size=%ux%u len=%u",int(fb->format),(unsigned)fb->width,(unsigned)fb->height,(unsigned)fb->len); }
     if (running && !workBusy && valid) {   // hand the detector a copy when it is free
       memcpy(work, fb->buf, fb->len);
       workAt = millis();
       workBusy = true;
       xTaskNotifyGive(detTask);                                // detTask stays valid until end() has seen us exit
     }
-    if (CamServer::viewers() > 0 && small && valid) {   // only encode video if someone is watching
+    if (CamServer::viewers() > 0 && small && valid && millis()-lastVideo>=200) {
+      lastVideo=millis();
       // The software JPEG encoder is slow, so stream a 2x2-averaged half-resolution (320x240) copy, about 4x faster.
       // (Detection still uses the full 640x480; the page draws tag outlines from the full-size coordinates.)
       uint32_t hist[256] = {0};
@@ -201,6 +210,8 @@ void captureTask(void *) {
         uint8_t *o = small + (size_t)y * (W / 2);
         for (int x = 0; x < W / 2; x++) { o[x] = (r0[2 * x] + r0[2 * x + 1] + r1[2 * x] + r1[2 * x + 1]) >> 2; hist[o[x]]++; }
       }
+      // Return the sole camera buffer before the slow JPEG conversion and HTTP copy.
+      esp_camera_fb_return(fb); fb=nullptr;
       // Display-only contrast stretch (1st..99th percentile -> 0..255) so a dim, hazy scene is readable.
       const uint32_t total = (W / 2) * (H / 2);
       uint32_t acc = 0; int lo = 0, hi = 255;
@@ -217,11 +228,13 @@ void captureTask(void *) {
 
       uint8_t *jpg = nullptr;
       size_t jl = 0;
+      uint32_t encodeAt=millis();
       if (fmt2jpg(rgb, total * 3, W / 2, H / 2, PIXFORMAT_RGB888, 65, &jpg, &jl) && jl) CamServer::publish(jpg, jl);
-      else LOG("tags: jpeg encode failed (heap %u, largest block %u)\n", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+      else { Diag::count(Diag::EncodeFail); DIAG_EVERY(5000,"tag jpeg failed heap=%u largest=%u",ESP.getFreeHeap(),ESP.getMaxAllocHeap()); }
+      DIAG_EVERY(10000,"tag jpeg_ms=%lu bytes=%u stack=%u",(unsigned long)(millis()-encodeAt),(unsigned)jl,(unsigned)uxTaskGetStackHighWaterMark(nullptr));
       if (jpg) free(jpg);
     }
-    esp_camera_fb_return(fb);
+    if (fb) esp_camera_fb_return(fb);
     vTaskDelay(1);
   }
   capDone = true;
@@ -322,7 +335,7 @@ bool Tags::begin(const TagCfg &cfg, ActionCb cb, CamServer::CmdFn cmd) {
   actionCb = cb;
   res = Info();
 
-  if (!psramFound()) { LOG("tags: no PSRAM (enable OPI PSRAM)\n"); return false; }
+  if (!psramFound()) { Diag::event("tag no PSRAM"); return false; }
 
   // The detector makes thousands of small allocations. By default anything under 4 KB goes to the scarce internal
   // RAM, which starved the video stream (14 KB left with a viewer connected). Send nearly everything to PSRAM.
@@ -344,7 +357,7 @@ bool Tags::begin(const TagCfg &cfg, ActionCb cb, CamServer::CmdFn cmd) {
   c.grab_mode = CAMERA_GRAB_LATEST;
 
   esp_err_t e = esp_camera_init(&c);
-  if (e != ESP_OK) { LOG("tags: camera init failed 0x%x\n", e); return false; }
+  if (e != ESP_OK) { Diag::event("tag camera init error=0x%x",e); return false; }
   applySensor(esp_camera_sensor_get(), C);
 
   work = (uint8_t *)ps_malloc((size_t)W * H);
@@ -352,6 +365,7 @@ bool Tags::begin(const TagCfg &cfg, ActionCb cb, CamServer::CmdFn cmd) {
   rgb = (uint8_t *)ps_malloc((size_t)(W / 2) * (H / 2) * 3);
   resMtx = xSemaphoreCreateMutex();
   if (!work || !small || !rgb || !resMtx || !CamServer::start(PAGE, statusJson, cmd)) {
+    Diag::event("tag buffer/server allocation failed heap=%u psram=%u",ESP.getFreeHeap(),ESP.getFreePsram());
     free(work); work = nullptr;
     free(small); small = nullptr;
     free(rgb); rgb = nullptr;
@@ -364,19 +378,23 @@ bool Tags::begin(const TagCfg &cfg, ActionCb cb, CamServer::CmdFn cmd) {
   workBusy = false;
   capDone = true; detDone = false;
   if (xTaskCreatePinnedToCore(detectorTask, "apriltag", DETECT_STACK, nullptr, 1, &detTask, 1) != pdPASS) {
+    Diag::event("tag detector task allocation failed");
     detDone = true; Tags::end(); return false;
   }
   capDone = false;
   if (xTaskCreatePinnedToCore(captureTask, "tagcam", 8192, nullptr, 1, nullptr, 0) != pdPASS) {
+    Diag::event("tag capture task allocation failed");
     capDone = true; Tags::end(); return false;
   }
   LOG("tags: running (free heap %u, psram %u), video at http://<ip>/\n", ESP.getFreeHeap(), ESP.getFreePsram());
+  Diag::event("tag camera started");
   return true;
 }
 
 void Tags::end() {
   if (!running) return;
   running = false;
+  Diag::event("tag camera stopping");
   // The capture task notifies the detector task, so wait for the capture task to be gone first; the detector
   // notices `running == false` on its own within 200 ms.
   while (!(capDone && detDone)) vTaskDelay(pdMS_TO_TICKS(20)); // workers must finish before buffers are freed
@@ -388,6 +406,7 @@ void Tags::end() {
   free(rgb); rgb = nullptr;
   if (resMtx) { vSemaphoreDelete(resMtx); resMtx = nullptr; }
   LOG("tags: stopped\n");
+  Diag::event("tag camera stopped");
 }
 
 bool Tags::active() { return running; }

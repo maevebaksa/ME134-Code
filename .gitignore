@@ -11,3 +11,4 @@ android/**/build/
 beacon-inventory.local.json
 .venv-deck/
 native-previews/
+*.local.log

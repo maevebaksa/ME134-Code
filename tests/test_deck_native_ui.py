@@ -62,6 +62,20 @@ class NativeUITests(unittest.TestCase):
         self.assertEqual(w.trim.value(),1)
         QTest.mouseClick(w.nav[0],Qt.LeftButton); self.assertEqual(w.page,0)
 
+    def test_app_update_without_fish_or_with_stale_connection(self):
+        from unittest.mock import Mock
+        w=self.w; w.perform_update=Mock(); w.connected=False
+        w.update_app(); w.perform_update.assert_called_once()
+        self.assertNotIn('standby',w.link.calls)
+        w.updating=False; w.connected=True; w.telemetry.received-=5
+        w.update_app(); self.assertEqual(w.perform_update.call_count,2)
+
+    def test_app_update_stops_a_live_fish_first(self):
+        from unittest.mock import Mock
+        w=self.w; w.perform_update=Mock(); w.update_app()
+        self.assertEqual(w.link.calls[-1],'standby'); w.perform_update.assert_not_called()
+        w.on_robot('update-stop','ok standby',''); w.perform_update.assert_called_once()
+
     def test_beacons_pagination_no_scroll_and_stale(self):
         w=self.w; w.count.setValue(16); w.set_page(1); self.app.processEvents()
         self.assertEqual(w.size().width(),1280); self.assertEqual(w.size().height(),800)
