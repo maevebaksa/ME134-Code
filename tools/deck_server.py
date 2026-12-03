@@ -50,11 +50,50 @@ def validate_layout(data):
         if 'reverse_rssi1m' in item and 'reverse_exponent' in item:
             anchors[-1].update(reverse_rssi1m=finite(item['reverse_rssi1m'],-120,-10),
                                reverse_exponent=finite(item['reverse_exponent'],1,6))
-    return {"width": width, "height": height, "fish_z": fish_z, "beacons": anchors}
+    model = data.get('position_model', 'calibrated')
+    if model not in ('relative', 'calibrated'): raise ValueError('Unknown positioning model')
+    return {"width": width, "height": height, "fish_z": fish_z, "beacons": anchors,
+            "position_model": model}
+
+
+def estimate_relative_position(layout, readings, quality=None):
+    """Fit dBm differences (power ratios), cancelling the unknown shared TX offset."""
+    anchors=[]
+    for a in layout['beacons']:
+        r=readings.get(a['id'])
+        if r is not None and r[1]<1500:
+            anchors.append((a['x'],a['y'],a.get('z',0)-layout.get('fish_z',0),r[0],
+                            (quality or {}).get(a['id'],1)/(1+r[1]/500)))
+    if len(anchors)<3: return {'valid':False,'reason':'Need 3 fresh beacons'}
+    width,height=layout['width'],layout['height']
+    if not any(abs((b[0]-a[0])*(c[1]-a[1])-(c[0]-a[0])*(b[1]-a[1]))>1e-6*width*height
+               for i,a in enumerate(anchors) for j,b in enumerate(anchors[i+1:],i+1) for c in anchors[j+1:]):
+        return {'valid':False,'reason':'Beacon positions are collinear'}
+    # Shared path-loss exponent n=2. For candidate distances, RSSI+20log10(d)
+    # should be identical. Weighted centering removes that common unknown level.
+    def score(x,y):
+        levels=[(rssi+10*math.log10(max(.0025,(x-ax)**2+(y-ay)**2+dz*dz)),w)
+                for ax,ay,dz,rssi,w in anchors]
+        total=sum(w for _,w in levels); mean=sum(v*w for v,w in levels)/total
+        return sum(w*(v-mean)**2 for v,w in levels)/total
+    candidates=[(score(width*i/20,height*j/20),width*i/20,height*j/20) for i in range(21) for j in range(21)]
+    best=min(candidates)
+    # Refine several seeds: ratio fits can have more than one local minimum.
+    for _,x,y in sorted(candidates)[:4]:
+        dx,dy=width/20,height/20
+        for _ in range(10):
+            value,x,y=min((score(px,py),px,py) for px in (max(0,x-dx),x,min(width,x+dx))
+                          for py in (max(0,y-dy),y,min(height,y+dy)))
+            dx*=.5;dy*=.5
+        best=min(best,(value,x,y))
+    residual,x,y=best; residual=math.sqrt(residual)
+    if residual>6: return {'valid':False,'reason':'Relative signals disagree','residual_db':residual}
+    return {'valid':True,'x':x,'y':y,'anchors':len(anchors),'relative':True,'residual_db':residual}
 
 
 def estimate_position(layout, readings, quality=None):
     """Least-squares radio-range estimate, never a measured pose or heading."""
+    if layout.get('position_model')=='relative': return estimate_relative_position(layout,readings,quality)
     anchors = []
     for a in layout["beacons"]:
         r = readings.get(a["id"])

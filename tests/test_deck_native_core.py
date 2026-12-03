@@ -21,6 +21,20 @@ class NativeCoreTests(unittest.TestCase):
         d=DriveIntent(); d.sample(0,0,False,True,80,4,'frequency')
         self.assertEqual(d.sample(1,0,False,True,80,4,'frequency'),'drive 80 4.0 100')
 
+    def test_dropped_mode_command_is_retried(self):
+        done=threading.Event(); calls=[]
+        def transport(ip,port,cmd,timeout):
+            calls.append(cmd)
+            if cmd=='reverse_ble' and calls.count(cmd)==1: raise TimeoutError()
+            return 'ok' if cmd!='status' else 'state=standby control=manual'
+        def callback(kind,reply,error):
+            if kind=='mode:reverse_ble' and not error: done.set()
+        link=RobotLink(callback,transport)
+        try:
+            link.connect('127.0.0.1');link.command('reverse_ble','mode:reverse_ble')
+            self.assertTrue(done.wait(2));self.assertEqual(calls.count('reverse_ble'),2)
+        finally:link.close()
+
     def test_mode_switch_has_time_for_camera_teardown(self):
         done=threading.Event(); seen=[]
         def transport(ip,port,command,timeout):

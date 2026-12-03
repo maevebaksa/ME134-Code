@@ -210,7 +210,17 @@ class RobotLink:
                     if command is None: continue
                 # Camera teardown/init can exceed a second; manual drive packets stay short.
                 timeout=5 if kind.startswith('mode:') or kind in ('stop','update-stop') else .75 if kind in ('status','connect') else .25
-                reply = self.transport(*endpoint, command, timeout=timeout)
+                for attempt in range(2 if kind.startswith('mode:') else 1):
+                    with self.condition:
+                        if epoch != self.epoch or self.closed: break
+                    try:
+                        reply = self.transport(*endpoint, command, timeout=timeout)
+                        break
+                    except OSError:
+                        if attempt or not kind.startswith('mode:'): raise
+                else: raise TimeoutError('No mode reply')
+                with self.condition:
+                    if epoch != self.epoch or self.closed: continue
                 if reply.startswith('err'): raise ValueError(reply[4:])
                 if kind in ('status', 'connect') and not reply.startswith('state='):
                     raise ValueError('This address is not a fish')

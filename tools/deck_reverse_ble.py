@@ -15,6 +15,7 @@ def homing_sample(token,target,sequence,reading,received,now=None):
 
 def reverse_layout(layout):
     result=validate_layout(layout)
+    if result['position_model']=='relative': return result
     result['beacons']=[dict(a,rssi1m=a['reverse_rssi1m'],exponent=a['reverse_exponent'])
                        for a in result['beacons'] if 'reverse_rssi1m' in a]
     return result

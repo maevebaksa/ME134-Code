@@ -83,6 +83,38 @@ class NativeUITests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'cancelled'): pending[0][0]()
         pending[0][1](None,'Capture cancelled')
 
+    def test_mode_buttons_have_one_selection_even_when_switch_is_rejected(self):
+        w=self.w; w.mode='ble';w.show_mode();w.connected=False
+        w.mode_buttons['reverse_ble'].click()
+        self.assertEqual([m for m,b in w.mode_buttons.items() if b.isChecked()],['ble'])
+        w.connected=True;w.telemetry.fields['reverse_ble']='1'
+        w.mode_buttons['reverse_ble'].click()
+        self.assertEqual([m for m,b in w.mode_buttons.items() if b.isChecked()],['reverse_ble'])
+        w.mode_buttons['reverse_ble'].click()
+        self.assertEqual([m for m,b in w.mode_buttons.items() if b.isChecked()],['reverse_ble'])
+        w.telemetry.fields['control']='ble';w.on_robot('mode:reverse_ble','','No reply')
+        self.assertEqual([m for m,b in w.mode_buttons.items() if b.isChecked()],['ble'])
+
+    def test_relative_default_and_advanced_choice_preserve_calibration(self):
+        from deck_native import InlineChoice
+        w=self.w; self.assertEqual(w.layout_data['position_model'],'relative')
+        w.layout_data['beacons'][0].update(rssi1m=-70,reverse_rssi1m=-75,reverse_exponent=2.5)
+        w.positioning_dialog(); panel=w.overlays[-1]
+        choice=panel.findChild(InlineChoice,'positionModel')
+        choice.setCurrentIndex(choice.findData('calibrated'))
+        self.assertEqual(w.layout_data['position_model'],'calibrated')
+        choice.setCurrentIndex(choice.findData('relative'))
+        self.assertEqual(w.layout_data['beacons'][0]['rssi1m'],-70)
+        self.assertEqual(w.layout_data['beacons'][0]['reverse_rssi1m'],-75)
+        self.assertEqual(json.loads((Path(self.temp.name)/'pool.json').read_text())['position_model'],'relative')
+
+    def test_live_connection_disables_radio_sleep_without_changing_mode(self):
+        w=self.w
+        w.on_robot('status','state=beacon control=ble ps=1','')
+        self.assertEqual(w.link.calls[-1],'ps 0'); self.assertEqual(w.mode,'ble')
+        count=len(w.link.calls); w.on_robot('status','state=beacon control=ble ps=1','')
+        self.assertEqual(len(w.link.calls),count)
+
     def test_selected_beacon_updates_run_in_parallel_and_report_failures(self):
         w=self.w; pending=[]; w.task=lambda run,done:pending.append((run,done))
         w.beacon_addresses={str(i):{'ip':f'192.168.8.{i}','mac':f'MAC{i}'} for i in (1,2,3)}
@@ -142,7 +174,7 @@ class NativeUITests(unittest.TestCase):
             w.poll_reverse()
         w.reverse_at=__import__('time').monotonic(); w.tick()
         self.assertEqual(w.visibility.text(),'1 / 5 hear fish')
-        self.assertIn('Calibrate Reverse BLE',w.position_label.text())
+        self.assertIn('Need 3 fresh beacons',w.position_label.text())
         self.assertNotIn('drive', ' '.join(w.link.calls))
         w.set_mode('ble'); self.assertFalse(w.reverse_telemetry.readings)
 

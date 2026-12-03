@@ -30,6 +30,21 @@ class PoolTests(unittest.TestCase):
         self.assertEqual(set(result),{1,2,3}); self.assertFalse(errors)
         self.assertIn('Attempt 3 · 2/3 accepted',progress[-1]); self.assertIn('1: accepted',progress[-1])
 
+    def test_relative_position_uses_ratios_and_heights_without_calibration(self):
+        from deck_reverse_ble import reverse_layout
+        layout=validate_layout(dict(DEFAULT_LAYOUT,position_model='relative',fish_z=.2))
+        layout['beacons'].extend([dict(id=4,x=2,y=1,z=.4,rssi1m=-90,exponent=5),dict(id=5,x=1,y=0,z=.3,rssi1m=-40,exponent=1)])
+        for offset in (-45,-65,-85):
+            readings={a['id']:(offset-20*math.log10(math.sqrt((.7-a['x'])**2+(.4-a['y'])**2+(a['z']-.2)**2)),0) for a in layout['beacons']}
+            for effective in (layout,reverse_layout(layout)):
+                result=estimate_position(effective,readings)
+                self.assertTrue(result['valid']); self.assertTrue(result['relative'])
+                self.assertAlmostEqual(result['x'],.7,places=2); self.assertAlmostEqual(result['y'],.4,places=2)
+        self.assertFalse(estimate_position(layout,{1:(-60,0),2:(-61,0)})['valid'])
+        self.assertFalse(estimate_position(layout,{i:(-60,2000) for i in range(1,6)})['valid'])
+        for a in layout['beacons']: a['y']=0
+        self.assertFalse(estimate_position(layout,{i:(-60,0) for i in range(1,6)})['valid'])
+
     def test_partial_samples_survive_windows_and_accept_immediately(self):
         history={}; reports=[]
         with patch('deck_server.time.sleep'), patch('deck_server.time.monotonic',side_effect=[i*.25 for i in range(24)]):
