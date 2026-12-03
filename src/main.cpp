@@ -323,6 +323,7 @@ static String statusLine() {
            WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0,
            WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "-");
   String s(b);
+  s += String(" motion=") + Motor::intendedMotion();
   s += " trim=" + String(cfg.tune.trim) + " reverse=" + String(cfg.tune.reverse ? 1 : 0);
   s += String(" control=") + (state == ST_TRACK ? "yellow" : state == ST_TAG ? "tag" : state == ST_BEACON ? "ble" : "manual");
   s += " target=" + String(targetBeacon) + " homing=" + homingStatus + " arrival=" + String(arrivalRssi, 1);

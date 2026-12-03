@@ -1,5 +1,6 @@
 #include "motor.h"
 #include "steering.h"
+#include "motion.h"
 #include <driver/gpio.h>
 
 static const int IN1 = D0;
@@ -82,6 +83,9 @@ void Motor::flapStop() {
 }
 
 bool Motor::running() { return flapActive; }
+const char *Motor::intendedMotion() {
+  return motionIntent(flapActive, tune.strength, tune.freq, tune.bias);
+}
 
 void Motor::service() {
   if (!flapActive) return;

@@ -10,6 +10,18 @@ from deck_server import DEFAULT_LAYOUT
 
 
 class NativeCoreTests(unittest.TestCase):
+    def test_motion_uses_motor_report_not_saved_bias_or_old_tag_action(self):
+        t = Telemetry()
+        t.update('state=tag control=tag motion=left bias=0 action=right',10)
+        self.assertEqual(t.motion(11),'Turning left')
+        t.update('state=beacon control=ble motion=right bias=0',11)
+        self.assertEqual(t.motion(12),'Turning right')
+        t.update('state=tag control=tag motion=stopped action=left',12)
+        self.assertEqual(t.motion(13),'Stopped')
+        self.assertEqual(t.motion(15),'Motion —')
+        t.update('state=flap bias=65',16)
+        self.assertEqual(t.motion(16),'Motion —')
+
     def test_arm_release_disconnect_and_page_change(self):
         d = DriveIntent()
         self.assertIsNone(d.sample(0,-1,False,True,50,2.5))

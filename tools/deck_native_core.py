@@ -49,6 +49,13 @@ class Telemetry:
             return None
         return reading[0]
 
+    def motion(self, now=None):
+        now = time.monotonic() if now is None else now
+        if now-self.received >= 2.5:
+            return 'Motion —'
+        return {'stopped':'Stopped', 'forward':'Forward', 'left':'Turning left',
+                'right':'Turning right'}.get(self.fields.get('motion'),'Motion —')
+
 
 class DriveIntent:
     """Re-arm only after all controls return to neutral. Left stick up = throttle."""

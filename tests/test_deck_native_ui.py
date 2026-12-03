@@ -81,5 +81,14 @@ class NativeUITests(unittest.TestCase):
         w.active=True; w.set_page(2); before=len(w.link.calls); w.tick()
         self.assertEqual(len(w.link.calls),before)
 
+    def test_live_motion_and_stale_indicator(self):
+        w=self.w
+        w.on_robot('status','state=tag control=tag motion=left action=right bias=0','')
+        self.assertEqual(w.state_label.text(),'Turning left')
+        w.on_robot('status','state=beacon control=ble motion=stopped homing=signal_lost','')
+        self.assertEqual(w.state_label.text(),'Stopped')
+        w.telemetry.received-=4; w.tick()
+        self.assertEqual(w.state_label.text(),'Motion —')
+
 
 if __name__=='__main__': unittest.main()

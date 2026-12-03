@@ -343,7 +343,7 @@ class Flapper(QWidget):
         self.target = QComboBox(); self.fill_targets()
         self.go = button('Swim to beacon', self.go_beacon, 'primary')
         box.addWidget(self.target); box.addWidget(self.go)
-        self.state_label = label('Stopped', 'muted'); box.addWidget(self.state_label)
+        self.state_label = label('Motion —', 'heading'); box.addWidget(self.state_label)
         content.addWidget(controls, 2)
         visual, box = card(); self.visual = QStackedWidget()
         self.pad = Pad(); self.pad.changed.connect(self.pad_changed); self.visual.addWidget(self.pad)
@@ -438,7 +438,7 @@ class Flapper(QWidget):
         if kind in ('status', 'connect'):
             self.connected = True; self.telemetry.update(reply)
             self.mode = self.telemetry.fields.get('control', 'manual'); self.show_mode()
-            self.state_label.setText({'standby':'Stopped','flap':'Swimming','tag':'AprilTag','track':'Yellow','beacon':'BLE','sleep':'Sleeping'}.get(self.telemetry.fields.get('state'), ''))
+            self.state_label.setText(self.telemetry.motion())
             self.position = self.tracker.update(self.layout_data, self.telemetry.readings)
             if kind == 'connect':
                 self.message(''); self.trim.setValue(int(self.telemetry.fields.get('trim',0)))
@@ -474,6 +474,7 @@ class Flapper(QWidget):
         online = self.connected and now-self.telemetry.received < 2.5
         if not online or self.mode != 'ble': self.position = None
         self.connection.setText('Online' if online else 'Offline')
+        self.state_label.setText(self.telemetry.motion() if online else 'Motion —')
         x, y, buttons, attached = self.gamepad.sample() if self.gamepad else (0.,0.,set(),False)
         presses = buttons-self.previous; self.previous = buttons
         dialog = QApplication.activeModalWidget()

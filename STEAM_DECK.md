@@ -174,6 +174,10 @@ Onboard autonomous modes remain active until stopped.
 
 - **Drive:** Manual, AprilTag, Yellow and BLE; strength, frequency, Swim, native
   camera images or a beacon destination. Camera mode uses `/capture` directly.
+  The motion indicator reports the fish motor's active logical command: Stopped,
+  Forward, Turning left or Turning right. It is intended motion, not measured
+  movement. It requires the updated S3 firmware (`motion=` in status); old or stale
+  telemetry shows Motion —. Trim/reversal do not relabel the logical direction.
 - **Beacons:** fish-reported RSSI bars/dBm and fresh visible/total count. Scan
   enters BLE mode without swimming. Total is configurable from 1–16; six rows
   per page keep the screen fixed. Missing/stale readings show a dash after 1.5 s.
