@@ -10,7 +10,7 @@ The fish firmware, Steam Deck controller and Android app expose four control mod
 | BLE | `ble` | Camera off, scans beacons; motors stay stopped until a destination is selected |
 
 The native Deck app additionally offers **Reverse BLE** (`reverse_ble`) for
-stationary beacon-side RSSI measurement and independently calibrated XY estimates.
+beacon-side RSSI measurement, homing, and independently calibrated XY estimates.
 
 `standby` / `stop` always cancels autonomous control and stops the tail. `beacon N`
 selects beacon 1–16 and starts experimental RSSI homing. `ble` cancels homing while
@@ -333,9 +333,18 @@ This is distance-model calibration, not a surveyed XY fingerprint map.
 
 Update the Deck app, fish firmware and each participating beacon's firmware.
 Use **Beacons → Find** so the Deck knows each beacon's Wi-Fi address, then select
-**Drive → Reverse BLE**. This is a stationary positioning/measurement mode:
-the fish advertises its Wi-Fi MAC identity at +9 dBm and its motor remains stopped.
-It does not run forward BLE homing or fuse the two directions.
+**Drive → Reverse BLE**. The fish advertises its Wi-Fi MAC identity at +9 dBm.
+It stays stopped until you select a beacon and press **Swim to beacon**. Homing
+uses the page's strength/frequency and the selected beacon's RSSI: probe forward,
+curve when the signal worsens, and stop after a sustained arrival signal. This
+does not measure bearing or fuse the two directions. Calibration cancels homing.
+
+The Deck relays only the selected session's fresh measurements. The fish rejects
+wrong-target, duplicate and old-session packets, and stops when the source reading
+reaches 1.5 seconds old. That age includes time spent waiting on the Deck. Loss of
+Wi-Fi stops homing; Stop, changing modes, or putting the app in the background
+also cancels it. Update the app and fish firmware for homing; the previously
+released reverse-capable beacon firmware is sufficient.
 
 The Deck polls beacon-side RSSI over Wi-Fi. Beacons scan only for the selected
 fish, with a six-second lease that expires if polling stops. Sleep and OTA stop
@@ -353,6 +362,8 @@ starts/renews scanning and returns status, and `reverse off` stops it. Beacon
 status exposes `reverse_seen`, `reverse_rssi`, `reverse_age`, `reverse_packets`,
 and `reverse_fish`. The fish advertises a distinct `FSH` version-1 payload; forward
 anchor packets retain their existing `FIS` format. No credentials are advertised.
+`reverse_beacon <id> <strength> <Hz>` selects a target and returns a session token;
+`reverse_rssi <token> <id> <sequence> <RSSI> <age_ms>` supplies expiring readings.
 
 | Command | Result |
 |---|---|

@@ -23,6 +23,7 @@
 #include "settings.h"
 #include "networks.h"
 #include "beacons.h"
+#include "reverse_homing.h"
 #include <math.h>
 #include "motor.h"
 #include "portal.h"
@@ -122,6 +123,7 @@ static uint32_t homingAt = 0, closeAt = 0;
 static bool havePrevious = false, arrived = false;
 static uint32_t cameraAt = 0;
 static const char *homingStatus = "idle";
+static ReverseHomingSample reverseSample;
 
 // ---------------------------------------------------------------- Wi-Fi
 
@@ -329,6 +331,7 @@ static void leaveCam(State s) {
 static bool setState(State s) {
   remoteDrive = false;
   if (s == state) return true;
+  reverseSample.clear();
   Diag::event("mode %d -> %d",int(state),int(s));
   if (state == ST_FLAP) Motor::flapStop();
   if (state == ST_BEACON || state == ST_REVERSE_BLE) { Motor::flapStop(); Beacons::end(); homingStatus = "idle"; }
@@ -385,7 +388,7 @@ static String statusLine() {
   s += " boot_id=" + String(bootId,HEX) + " reset=" + resetName() + " boot_button=ignored";
   s += " trim=" + String(cfg.tune.trim) + " reverse=" + String(cfg.tune.reverse ? 1 : 0);
   s += String(" control=") + (state == ST_TRACK ? "yellow" : state == ST_TAG ? "tag" : state == ST_BEACON ? "ble" : state == ST_REVERSE_BLE ? "reverse_ble" : "manual");
-  s += " reverse_ble=1 fish_mac=" + WiFi.macAddress();
+  s += " reverse_ble=1 reverse_homing=1 fish_mac=" + WiFi.macAddress();
   s += " target=" + String(targetBeacon) + " homing=" + homingStatus + " arrival=" + String(arrivalRssi, 1);
   s += " " + Beacons::status();
   s += " heap=" + String(ESP.getFreeHeap() / 1024) + "k/" + String(ESP.getMaxAllocHeap() / 1024) + "k psram=" +
@@ -434,13 +437,13 @@ static String handle(String s) {
   if (cmd=="logs") return Diag::read(strtoul(arg.c_str(),nullptr,10));
   if (cmd=="ota") { setState(ST_STANDBY); return Ota::begin(cfg); }
   if (Ota::active && cmd!="status" && cmd!="standby" && cmd!="stop") return "err firmware upload active";
-  const bool autoMode=cmd=="tag" || cmd=="yellow" || cmd=="track" || cmd=="ble";
+  const bool autoMode=cmd=="tag" || cmd=="yellow" || cmd=="track" || cmd=="ble" || cmd=="reverse_ble";
   if ((autoMode && arg.length()) || cmd=="autopower") {
     int strength; float hz; char extra;
     if(sscanf(arg.c_str(),"%d %f %c",&strength,&hz,&extra)!=2 || strength<0 || strength>100 || !isfinite(hz) || hz<.2f || hz>20)
       return "err power <0..100> <0.2..20 Hz>";
-    if(cmd=="autopower" && !camMode(state) && state!=ST_BEACON) return "err select automatic mode first";
-    State targetMode=cmd=="tag" ? ST_TAG : cmd=="ble" ? ST_BEACON : ST_TRACK;
+    if(cmd=="autopower" && !camMode(state) && state!=ST_BEACON && state!=ST_REVERSE_BLE) return "err select automatic mode first";
+    State targetMode=cmd=="tag" ? ST_TAG : cmd=="ble" ? ST_BEACON : cmd=="reverse_ble" ? ST_REVERSE_BLE : ST_TRACK;
     if(autoMode && state!=targetMode) setState(ST_STANDBY);
     cfg.tune.strength=strength; cfg.tune.freq=hz;
     if(autoMode) cfg.tune.bias=0;
@@ -486,7 +489,29 @@ static String handle(String s) {
     if (!Beacons::begin()) return "err BLE scan failed";
     return Beacons::status();
   }
-  if (cmd == "reverse_ble") return setState(ST_REVERSE_BLE) ? "ok reverse BLE" : "err reverse BLE advertising failed";
+  if (cmd == "reverse_ble") {
+    if (!setState(ST_REVERSE_BLE)) return "err reverse BLE advertising failed";
+    Motor::flapStop(); reverseSample.clear(); targetBeacon=0; havePrevious=false; arrived=false; closeAt=0; homingAt=0; homingStatus="idle";
+    return "ok reverse BLE (select beacon to swim)";
+  }
+  if (cmd == "reverse_beacon") {
+    int id,strength; float hz; char extra;
+    if (sscanf(arg.c_str(),"%d %d %f %c",&id,&strength,&hz,&extra)!=3 || id<1 || id>16 || strength<0 || strength>100 || !isfinite(hz) || hz<.2f || hz>20)
+      return "err reverse_beacon <id> <strength> <Hz>";
+    if (state!=ST_REVERSE_BLE) return "err select reverse BLE first";
+    Motor::flapStop(); targetBeacon=id; havePrevious=false; arrived=false; closeAt=0; homingAt=0; homingStatus="waiting";
+    cfg.tune.strength=strength; cfg.tune.freq=hz; cfg.tune.bias=0;
+    uint32_t token=esp_random(); if (!token) token=1;
+    reverseSample.select(id,token);
+    return "ok reverse homing token="+String(token)+" target="+String(id);
+  }
+  if (cmd == "reverse_rssi") {
+    unsigned long token,seq,age; int id; float signal; char extra;
+    if (sscanf(arg.c_str(),"%lu %d %lu %f %lu %c",&token,&id,&seq,&signal,&age,&extra)!=5 || id<1 || id>16)
+      return "err reverse_rssi <token> <id> <sequence> <RSSI> <age ms>";
+    if (state!=ST_REVERSE_BLE || !reverseSample.update(token,id,seq,signal,age,millis())) return "err stale reverse sample or wrong target";
+    return "ok reverse sample";
+  }
   if (cmd == "ble") {
     if (state == ST_BEACON) {
       Motor::flapStop(); targetBeacon = 0; havePrevious = false; arrived = false; closeAt = 0;
@@ -676,7 +701,7 @@ static void process(const Cmd &c) {
 // (The portal closes itself after 5 min and the robot deep-sleeps and retries.)
 static uint32_t linkDownSince = 0;
 static void checkLink() {
-  if ((remoteDrive || state == ST_BEACON) && WiFi.status() != WL_CONNECTED) {
+  if ((remoteDrive || state == ST_BEACON || state == ST_REVERSE_BLE) && WiFi.status() != WL_CONNECTED) {
     setState(ST_STANDBY); homingStatus = "wifi_lost";
   }
   if (state != ST_STANDBY || WiFi.status() == WL_CONNECTED) { linkDownSince = 0; return; }
@@ -841,7 +866,7 @@ void loop() {
   if (Serial) w=min(w,(uint32_t)25);
 #endif
   if (Ota::active) w = min(w,(uint32_t)5);
-  if (remoteDrive || state == ST_BEACON || camMode(state)) w = min(w, (uint32_t)50);
+  if (remoteDrive || state == ST_BEACON || state == ST_REVERSE_BLE || camMode(state)) w = min(w, (uint32_t)50);
   Cmd c;
   // Blocks (and lets the CPU light-sleep) until a packet arrives or the next stroke edge.
   // (idle wake-up every 10 s only to check the Wi-Fi link)
@@ -853,16 +878,16 @@ void loop() {
   checkLink();
   if (remoteDrive && millis() - driveAt > 750) setState(ST_STANDBY);
   if (camMode(state) && millis() - cameraAt > (state == ST_TRACK ? 1000u : (uint32_t)cfg.tag.holdMs)) Motor::flapStop();
-  if (state == ST_BEACON && millis() - homingAt >= 100) {
+  if ((state == ST_BEACON || state == ST_REVERSE_BLE) && millis() - homingAt >= 100) {
     float rssi; uint32_t age;
     if (!targetBeacon) { Motor::flapStop(); homingStatus = "idle"; }
-    else if (!Beacons::reading(targetBeacon, rssi, age)) {
+    else if (!(state==ST_REVERSE_BLE ? reverseSample.reading(millis(),rssi,age) : Beacons::reading(targetBeacon,rssi,age))) {
       Motor::flapStop(); havePrevious = false; closeAt = 0; homingStatus = "signal_lost";
     } else if (arrived) {
       Motor::flapStop(); homingStatus = "arrived";
     } else if (rssi >= arrivalRssi) {
       Motor::flapStop(); homingStatus = "checking_arrival";
-      if (age > 500) closeAt = 0; // a single old sample cannot confirm arrival
+      if (age > (state==ST_REVERSE_BLE ? 1500u : 500u)) closeAt = 0; // reverse samples expire before a single packet can confirm arrival
       else {
         if (!closeAt) closeAt = millis();
         if (millis() - closeAt >= 2000) { arrived = true; homingStatus = "arrived"; }

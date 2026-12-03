@@ -109,5 +109,22 @@ class NativeCoreTests(unittest.TestCase):
             self.assertLess(calls.index('drive 40 2.5 0'),calls.index('standby'))
         finally: release.set(); link.close()
 
+    def test_expired_measurement_is_not_sent_and_stop_discards_it(self):
+        checked=threading.Event(); calls=[]
+        def transport(ip,port,command,timeout):
+            calls.append(command)
+            return 'state=standby control=manual' if command=='status' else 'ok'
+        link=RobotLink(lambda *_:None,transport)
+        try:
+            link.connect('127.0.0.1')
+            def expired(): checked.set(); return None
+            link.measurement(expired)
+            self.assertTrue(checked.wait(2)); self.assertFalse(any(c.startswith('reverse_rssi') for c in calls))
+            with link.condition:
+                link.measurement(lambda:'reverse_rssi 1 1 1 -60 0')
+                link.command('standby','stop')
+                self.assertIsNone(link.drive)
+        finally: link.close()
+
 
 if __name__=='__main__': unittest.main()

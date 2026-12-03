@@ -6,6 +6,13 @@ from deck_native_core import verify_beacon
 from deck_server import exchange, finite, validate_layout
 
 
+def homing_sample(token,target,sequence,reading,received,now=None):
+    now=time.monotonic() if now is None else now
+    rssi,age=reading; age=age+max(0,now-received)*1000
+    if age>=1500 or not token: return None
+    return f'reverse_rssi {token} {target} {sequence} {rssi:.1f} {int(age)}'
+
+
 def reverse_layout(layout):
     result=validate_layout(layout)
     result['beacons']=[dict(a,rssi1m=a['reverse_rssi1m'],exponent=a['reverse_exponent'])

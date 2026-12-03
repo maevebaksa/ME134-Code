@@ -3,10 +3,15 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tools'))
-from deck_reverse_ble import reverse_readings, reverse_layout
+from deck_reverse_ble import reverse_readings, reverse_layout, homing_sample
 from deck_server import DEFAULT_LAYOUT, validate_layout
 
 class ReverseTests(unittest.TestCase):
+    def test_homing_samples_expire_while_queued(self):
+        self.assertEqual(homing_sample(123,4,2,(-65,200),10,10.5),'reverse_rssi 123 4 2 -65.0 700')
+        self.assertIsNone(homing_sample(123,4,2,(-65,200),10,11.3))
+        self.assertIsNone(homing_sample(0,4,2,(-65,0),10,10))
+
     def test_identity_age_and_missing_readings(self):
         addresses={'1':{'ip':'192.168.8.10','mac':'ANCHOR'},'2':{}}
         reply='device=beacon id=1 mac=ANCHOR reverse_ble=1 reverse_fish=AABBCCDDEEFF reverse_seen=1 reverse_rssi=-67 reverse_age=100'

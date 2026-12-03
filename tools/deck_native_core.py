@@ -183,6 +183,12 @@ class RobotLink:
             try: self.transport(*self.endpoint, 'standby', timeout=.25)
             except OSError: pass
 
+    def measurement(self, build_command):
+        """Latest-only measurement; compute its actual age when sent, not queued."""
+        with self.condition:
+            self.drive=('reverse-sample',build_command,self.epoch)
+            self.condition.notify()
+
     def _run(self):
         while True:
             with self.condition:
@@ -199,6 +205,9 @@ class RobotLink:
                 endpoint = self.endpoint
                 if kind in ('status', 'connect'): self.next_poll = time.monotonic()+.7
             try:
+                if callable(command):
+                    command=command()
+                    if command is None: continue
                 # Camera teardown/init can exceed a second; manual drive packets stay short.
                 timeout=5 if kind.startswith('mode:') or kind in ('stop','update-stop') else .75 if kind in ('status','connect') else .25
                 reply = self.transport(*endpoint, command, timeout=timeout)

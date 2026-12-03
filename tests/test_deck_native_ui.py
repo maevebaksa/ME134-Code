@@ -19,6 +19,9 @@ class FakeLink:
     def __init__(self): self.calls=[]; self.endpoint=('127.0.0.1',4210)
     def command(self,cmd,*args,**kwargs): self.calls.append(cmd)
     def movement(self,cmd): self.calls.append(cmd)
+    def measurement(self,build):
+        command=build()
+        if command: self.calls.append(command)
     def close(self): pass
 
 
@@ -35,7 +38,7 @@ class NativeUITests(unittest.TestCase):
         self.assertNotIn('reverse_ble',w.link.calls)
         w.telemetry.fields['reverse_ble']='1'; w.set_mode('reverse_ble')
         self.assertEqual(w.link.calls[-1],'reverse_ble')
-        self.assertFalse(w.go.isVisible()); self.assertFalse(w.strength.isVisible())
+        self.assertTrue(w.go.isVisible()); self.assertTrue(w.strength.isVisible())
         w.reverse_busy=True
         w.on_robot('status','state=reverse_ble control=reverse_ble reverse_ble=1 fish_mac=AA:BB:CC:DD:EE:FF motion=stopped','')
         w.task=lambda run,done:done(run(),'')
@@ -47,6 +50,21 @@ class NativeUITests(unittest.TestCase):
         self.assertIn('Calibrate Reverse BLE',w.position_label.text())
         self.assertNotIn('drive', ' '.join(w.link.calls))
         w.set_mode('ble'); self.assertFalse(w.reverse_telemetry.readings)
+
+    def test_reverse_homing_selects_target_power_and_forwards_only_fresh_readings(self):
+        w=self.w; w.mode='reverse_ble'; w.show_mode()
+        w.telemetry.fields.update(reverse_homing='1',fish_mac='AA:BB:CC:DD:EE:FF')
+        w.strength.setValue(60); w.frequency.setValue(32)
+        w.go_beacon(); self.assertFalse(any(c.startswith('reverse_beacon') for c in w.link.calls))
+        w.reverse_telemetry.update('control=ble beacons=1:-65:0')
+        w.go_beacon(); self.assertEqual(w.link.calls[-1],'reverse_beacon 1 60 3.2')
+        w.on_robot('reverse-select:1','ok token=123 target=1','')
+        w.task=lambda run,done:done(run(),'')
+        with patch('deck_native.reverse_readings',return_value=({1:(-65,0),2:(-80,0)},{})):
+            w.poll_reverse()
+        self.assertTrue(w.link.calls[-1].startswith('reverse_rssi 123 1 1 -65.0'))
+        w.stop(); self.assertEqual(w.reverse_token,0)
+        self.assertEqual(w.link.calls[-1],'standby')
 
     def test_individual_and_fish_heights_persist(self):
         w=self.w; w.pool_dialog(); panel=w.overlays[-1]
