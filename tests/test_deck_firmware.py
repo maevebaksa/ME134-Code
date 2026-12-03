@@ -10,6 +10,19 @@ from deck_native_core import boost_beacon, set_beacon_power
 
 
 class FirmwareTests(unittest.TestCase):
+    def test_shared_preparation_wait_is_cancellable_and_releases_lock(self):
+        cancel=threading.Event(); waiting=threading.Event(); result=[]
+        def worker():
+            try:
+                with fw.firmware_preparation(cancel,lambda _:waiting.set()): result.append('entered')
+            except ValueError as exc: result.append(str(exc))
+        with fw.firmware_preparation(threading.Event(),lambda _:None):
+            thread=threading.Thread(target=worker); thread.start()
+            self.assertTrue(waiting.wait(2)); self.assertFalse(result)
+            cancel.set(); thread.join(2); self.assertFalse(thread.is_alive())
+            self.assertEqual(result,['Update cancelled'])
+        with fw.firmware_preparation(threading.Event(),lambda _:None): pass
+
     def test_build_environment_removes_only_steam_overlay(self):
         overlay32='/steam/ubuntu12_32/gameoverlayrenderer.so'
         overlay64='/steam/ubuntu12_64/gameoverlayrenderer.so'

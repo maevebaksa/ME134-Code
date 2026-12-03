@@ -7,11 +7,26 @@ import re
 import subprocess
 import sys
 import time
+import threading
+from contextlib import contextmanager
 from deck_server import exchange, robot_address
 from firmware_prebuilt import prebuilt_image
 
 TARGETS = {'fish-xiao-s3':('xiao_esp32s3',9), 'beacon-wroom32e':('esp32_wroom32e_beacon',0),
            'beacon-c6':('xiao_esp32c6_beacon',13)}
+_preparation_lock=threading.Lock()
+
+
+@contextmanager
+def firmware_preparation(cancel,progress):
+    if not _preparation_lock.acquire(blocking=False):
+        progress('Waiting for shared firmware…')
+        while not _preparation_lock.acquire(timeout=.1):
+            if cancel.is_set(): raise ValueError('Update cancelled')
+    try:
+        if cancel.is_set(): raise ValueError('Update cancelled')
+        yield
+    finally: _preparation_lock.release()
 
 
 def build_environment():
@@ -95,14 +110,15 @@ def install_firmware(ip,port,identity,mac,progress,cancel,repo=None):
                         raise ValueError('Firmware build cancelled or timed out')
             if process.returncode: raise ValueError('Firmware build failed; see ~/.local/state/flapper/firmware.log')
     progress('Preparing firmware…')
-    image=prebuilt_image(repo,target,progress,cancel,validate_image)
-    if image is None:
-        if importlib.util.find_spec('platformio') is None:
-            run([sys.executable,'-m','pip','install','platformio==6.2.0'],'Installing PlatformIO')
-        environment=TARGETS[target][0]
-        run([sys.executable,'-m','platformio','run','-e',environment,'-j','2'],'Building firmware')
-        image=(repo/'.pio/build'/environment/'firmware.bin').read_bytes()
-    validate_image(image,target)
+    with firmware_preparation(cancel,progress):
+        image=prebuilt_image(repo,target,progress,cancel,validate_image)
+        if image is None:
+            if importlib.util.find_spec('platformio') is None:
+                run([sys.executable,'-m','pip','install','platformio==6.2.0'],'Installing PlatformIO')
+            environment=TARGETS[target][0]
+            run([sys.executable,'-m','platformio','run','-e',environment,'-j','2'],'Building firmware')
+            image=(repo/'.pio/build'/environment/'firmware.bin').read_bytes()
+        validate_image(image,target)
     if cancel.is_set(): raise ValueError('Update cancelled')
     # Recheck identity after the potentially long build, then arm the short upload window.
     verify(exchange(ip,port,'status',timeout=2))

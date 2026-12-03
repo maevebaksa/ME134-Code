@@ -985,7 +985,7 @@ class Flapper(QWidget):
             result=label('','muted'); result.setWordWrap(True)
             rows[identity]=(choice,result); box.addLayout(row(choice,result))
         status=label('','notice'); status.setWordWrap(True); box.addWidget(status)
-        update=button('Update selected',role='primary'); stop=button('Stop after current'); stop.setEnabled(False)
+        update=button('Update selected',role='primary'); stop=button('Stop queued'); stop.setEnabled(False)
         def selection():
             count=sum(choice.isChecked() and choice.isEnabled() for choice,_ in rows.values())
             update.setText(f'Update selected ({count})' if count else 'Update selected')
@@ -1024,11 +1024,16 @@ class Flapper(QWidget):
             running[0]=True; stop_after[0]=False; self.updating=True; self.intent.reset(); self.swim_held=False
             for choice,_ in rows.values(): choice.setEnabled(False)
             for control in (update,all_button,find_button): control.setEnabled(False)
-            stop.setEnabled(True); completed=[]; failed=[]; index=[0]
+            stop.setEnabled(True); completed=[]; failed=[]; index=[0]; active=[0]; finished=[False]
             def progress(text):
-                if not d.closed: status.setText(text)
+                if d.closed: return
+                for identity,_ in selected:
+                    if text.startswith(f'Beacon {identity} ('): rows[identity][1].setText(text.partition(' · ')[2]); break
+                status.setText(f'{len(completed)} updated · {active[0]} active')
             self.events.progress.connect(progress)
             def finish():
+                if finished[0]: return
+                finished[0]=True
                 self.events.progress.disconnect(progress); self.updating=False; running[0]=False
                 remaining=len(selected)-index[0]
                 text=f'{len(completed)} updated'
@@ -1039,21 +1044,24 @@ class Flapper(QWidget):
                 status.setText(text); stop.setEnabled(False); all_button.setEnabled(True); find_button.setEnabled(True)
                 for identity,(choice,_) in rows.items(): choice.setEnabled(bool(self.beacon_addresses.get(str(identity),{}).get('ip')))
                 selection()
-            def next_beacon():
-                if index[0]>=len(selected) or stop_after[0] or self.closing.is_set(): finish(); return
-                identity,address=selected[index[0]]; index[0]+=1
+            def launch():
+                identity,address=selected[index[0]]; index[0]+=1; active[0]+=1
                 prefix=f'Beacon {identity} ({index[0]}/{len(selected)}) · '
                 if not d.closed: rows[identity][1].setText('Updating…')
                 def done(result,error):
+                    active[0]-=1
                     success=not error and result=='Firmware updated'
                     (completed if success else failed).append(identity)
                     if not d.closed: rows[identity][1].setText('Updated' if success else error or result or 'Not verified')
-                    next_beacon()
+                    pump()
                 self.task(lambda:install_firmware(address['ip'],4211,identity,address.get('mac',''),
                           lambda text:self.events.progress.emit(prefix+text),self.closing),done)
-            next_beacon()
+            def pump():
+                while active[0]<3 and index[0]<len(selected) and not stop_after[0] and not self.closing.is_set(): launch()
+                if active[0]==0: finish()
+            pump()
         def stop_queue():
-            stop_after[0]=True; stop.setEnabled(False); status.setText('Finishing current beacon…')
+            stop_after[0]=True; stop.setEnabled(False); status.setText('Finishing active updates…')
         update.clicked.connect(start); stop.clicked.connect(stop_queue)
         refresh(); d.open()
 

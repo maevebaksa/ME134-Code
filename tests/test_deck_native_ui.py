@@ -32,14 +32,14 @@ class FakePad:
 
 
 class NativeUITests(unittest.TestCase):
-    def test_selected_beacon_updates_are_sequential_and_continue_after_failure(self):
+    def test_selected_beacon_updates_run_in_parallel_and_report_failures(self):
         w=self.w; pending=[]; w.task=lambda run,done:pending.append((run,done))
         w.beacon_addresses={str(i):{'ip':f'192.168.8.{i}','mac':f'MAC{i}'} for i in (1,2,3)}
         w.beacon_updates_dialog(); panel=w.overlays[-1]
         update=next(b for b in panel.findChildren(QPushButton) if b.text()=='Update selected')
         self.assertFalse(update.isEnabled()); self.assertFalse(panel.findChild(QCheckBox,'updateBeacon4').isEnabled())
         for i in (1,3): panel.findChild(QCheckBox,f'updateBeacon{i}').setChecked(True)
-        update.click(); self.assertTrue(w.updating); self.assertEqual(len(pending),1)
+        update.click(); self.assertTrue(w.updating); self.assertEqual(len(pending),2)
         calls=[]
         def install(ip,port,identity,mac,*args):
             calls.append((identity,ip,mac))
@@ -47,24 +47,27 @@ class NativeUITests(unittest.TestCase):
             return 'Firmware updated'
         with patch('deck_native.install_firmware',side_effect=install):
             while pending:
-                run,done=pending.pop(0)
+                run,done=pending.pop()
                 try: result,error=run(),''
                 except OSError as exc: result,error=None,str(exc)
                 done(result,error)
-                self.assertLessEqual(len(pending),1)
-        self.assertEqual(calls,[(1,'192.168.8.1','MAC1'),(3,'192.168.8.3','MAC3')])
+                self.assertLessEqual(len(pending),3)
+        self.assertEqual(sorted(calls),[(1,'192.168.8.1','MAC1'),(3,'192.168.8.3','MAC3')])
         self.assertFalse(w.updating); self.assertIn('1 updated',w.notice.text()); self.assertIn('Failed: 1',w.notice.text())
 
-    def test_stop_after_current_skips_remaining_beacons(self):
+    def test_stop_queued_finishes_three_active_beacons_and_skips_remaining(self):
         w=self.w; pending=[]; w.task=lambda run,done:pending.append((run,done))
-        w.beacon_addresses={str(i):{'ip':f'192.168.8.{i}'} for i in (1,2)}
+        w.beacon_addresses={str(i):{'ip':f'192.168.8.{i}'} for i in range(1,6)}
         w.beacon_updates_dialog(); panel=w.overlays[-1]
         next(b for b in panel.findChildren(QPushButton) if b.text()=='Select all').click()
         next(b for b in panel.findChildren(QPushButton) if b.text().startswith('Update selected')).click()
-        next(b for b in panel.findChildren(QPushButton) if b.text()=='Stop after current').click()
+        self.assertEqual(len(pending),3)
+        next(b for b in panel.findChildren(QPushButton) if b.text()=='Stop queued').click()
         self.assertTrue(w.updating)
-        _,done=pending.pop(); done('Firmware updated','')
-        self.assertFalse(pending); self.assertFalse(w.updating); self.assertIn('1 skipped',w.notice.text())
+        while pending:
+            _,done=pending.pop(); done('Firmware updated','')
+            if pending: self.assertTrue(w.updating)
+        self.assertFalse(w.updating); self.assertIn('2 skipped',w.notice.text())
 
     def test_beacon_update_entry_moved_to_settings(self):
         w=self.w; w.set_page(2); self.app.processEvents()
