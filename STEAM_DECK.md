@@ -71,10 +71,9 @@ joining the setup AP. All beacons start as ID 1: assign unique IDs before naviga
 
 ### Identify, sleep and wake beacons
 
-In **Pool → Find & identify physical beacons**, select **Find beacons on Wi-Fi**
-while the boards are awake. Each row shows the beacon ID and IP, a setup link,
-**Blink to identify**, **Sleep**, and **Wake**. The Deck remembers these rows across
-reloads. Status badges are explicitly the last known state, not a live guarantee.
+In **Beacons**, select **Find beacons on Wi-Fi**
+while the boards are awake. Tap a beacon ID to access its IP, **Blink**, **Sleep**,
+and **Wake**. The Deck remembers discovered addresses across restarts.
 Before sending a command it checks the beacon ID and, when available, chip MAC;
 if the address now belongs to another device it asks you to rediscover instead.
 
@@ -89,7 +88,7 @@ Sleep stops BLE, acknowledges the command, then enters timer-based deep sleep fo
 10 seconds. Each wake allows up to eight seconds to reconnect; after connecting,
 it listens for three seconds before sleeping again. Failed networks rotate on
 successive wakes. Wi-Fi and BLE are off during deep sleep. The Deck retries requests
-for up to 45 seconds, with a per-row Cancel button. Wake resumes BLE and stays awake.
+for up to 45 seconds; close the dialog to cancel retries. Wake resumes BLE and stays awake.
 Blink during a polling window extends it long enough to finish identification.
 Power cycling starts awake. Sleeping beacons cannot contribute to localization.
 Discovery can miss sleeping boards; discover them before sleeping and retain their
@@ -111,9 +110,20 @@ USB also accepts `identify`, `sleep`, and `wake` while the CPU is awake.
 
 ## Run on Steam Deck
 
-### Gaming Mode installation
+Flapper is a native Qt/SDL application with direct UDP control. No browser or
+local HTTP server runs in Gaming Mode. The three screens fit 1280×800.
 
-Switch to Desktop Mode and install **Google Chrome** from Discover. Open Konsole:
+### Install or upgrade
+
+In Desktop Mode, open Konsole. For an existing checkout:
+
+```sh
+cd ~/Games/ME134-Code
+git pull --ff-only origin main
+bash tools/install_deck.sh
+```
+
+For a new installation:
 
 ```sh
 mkdir -p ~/Games
@@ -123,99 +133,87 @@ cd ME134-Code
 bash tools/install_deck.sh
 ```
 
-This is a private repository: authenticate Git with your GitHub account when
-prompted (an HTTPS password prompt requires a personal access token, not your
-account password). Do not put tokens in the clone URL. An existing checkout can
-run `git pull --ff-only origin main` and then the installer.
+The public repository needs no GitHub login. The installer downloads pinned Qt
+and SDL packages into `~/.local/share/flapper/venv`. It needs Python 3.9 or newer,
+venv/pip, git and internet access; it does not change SteamOS or require root.
 
-In desktop Steam, choose **Games → Add a Non-Steam Game**, select **Flapper**,
-and click **Add Selected Programs**. If absent, browse to
-`/home/deck/.local/share/applications/flapper.desktop`.
-Return to **Gaming Mode → Library → Non-Steam → Flapper**.
-Use Steam Input's **Gamepad with Joystick Trackpad** template; set the right
-trackpad to **As Mouse** and its click to **Left Mouse Click** for navigating tabs.
-The touchscreen also works; Steam+X opens the keyboard.
+Keep the existing **Flapper** Steam entry: the launcher path has not changed.
+For a first install, desktop Steam → Games → Add a Non-Steam Game → Flapper.
+Return to Gaming Mode → Library → Non-Steam → Flapper.
 
-The launcher starts the bridge and a dedicated fullscreen Chrome window, then
-stops the bridge when Chrome exits. Logs: `~/.local/state/flapper/controller.log`.
-Do not run a second bridge manually while using the launcher.
+### Steam Input
 
-Join the robot router's 5 GHz network. Its 2.4 GHz and 5 GHz clients must be able
-to communicate. In System, enter fish IP **192.168.8.172**, port **4210**, and
-Connect (or Find robots if DHCP has changed the IP). Configure all five beacon
-IDs and measured coordinates in Pool.
+For Flapper, enable Steam Input and choose the **Gamepad** template. Edit Layout:
 
-### In-app updates
+- Left joystick: **Joystick** (left stick), not mouse.
+- D-pad: **Directional Pad**, standard gamepad Up/Down/Left/Right.
+- A and B: standard gamepad A and B.
+- Left and right trackpads: **As Mouse**.
+- Each trackpad's Click: **Left Mouse Click**.
 
-**System → Update controller** fetches `origin/main` and restarts the controller.
-If a fish is selected, it first requires an acknowledged stop. The Deck needs
-internet access and working GitHub authentication without an interactive prompt.
-If authentication expires, resolve it with `git fetch origin main` in Konsole.
-Local code changes or local commits block the update instead of being discarded.
-Pool settings remain in `~/.config/flapper/pool.json`; the dedicated browser
-profile retains robot IP and beacon discovery. Reconnect after updating.
-This updates Deck software only, not firmware on the fish or beacons.
+The app reads SDL gamepads directly, prioritizes mapped controllers over mouse
+emulators, and supports hotplugging. Settings → Controller lists devices and
+shows live input. Select the intended controller there if Automatic picks the
+wrong one. Steam+X opens the keyboard for text fields.
 
-### Manual Desktop Mode launch
+| Input | Action |
+|---|---|
+| Left stick up / sideways | Manual throttle / steering |
+| A | Select focused control; hold on Swim to swim |
+| B | Stop and close the current dialog |
+| D-pad | Move focus; left/right adjust a focused value |
+| LB / RB | Next screen / next control mode |
+| Trackpad or touch | Point, click, drag sliders or the steering pad |
 
-In Desktop Mode, copy/clone the repository and run:
+Manual drive stops on release, focus loss, page changes and controller loss.
+Controls must return to neutral before motion can resume. Pending motion packets
+are discarded before stop/mode commands. Firmware retains its 750 ms deadman.
+Onboard autonomous modes remain active until stopped.
 
-```sh
-cd ME134-Code
-python3 tools/deck_server.py
-```
+### Screens
 
-Open `http://127.0.0.1:8080` in a browser on that Deck. No Python packages, root access,
-or SteamOS changes are required. Keep the server terminal running. The bridge binds
-only to loopback, and sends commands to the explicitly selected fish over UDP.
-Allow UDP 4210 and 4211 on your local network if a firewall blocks discovery.
+- **Drive:** Manual, AprilTag, Yellow and BLE; strength, frequency, Swim, native
+  camera images or a beacon destination. Camera mode uses `/capture` directly.
+- **Beacons:** fish-reported RSSI bars/dBm and fresh visible/total count. Scan
+  enters BLE mode without swimming. Total is configurable from 1–16; six rows
+  per page keep the screen fixed. Missing/stale readings show a dash after 1.5 s.
+  Tap an ID to edit coordinates, calibrate, blink, sleep or wake that board.
+- **Settings:** fish connection, sleep/wake, trim/reversal, controller selection,
+  updates and exit. Extra firmware commands are inside Advanced.
 
-The Material-style interface has four tabs: **Drive** (manual controls, mode
-selection and pool map), **Pool** (dimensions, anchors and calibration), **Tune**
-(straight-swimming trim and tail settings), and **System** (connection and
-diagnostics). Start in System to connect, then switch to Drive. STOP stays visible
-on every tab. Leaving Drive stops manual swimming; gamepad swimming is disabled
-on the other tabs. Autonomous modes continue until you stop them. Keyboard users
-can change tabs with Left/Right or Home/End while a tab has focus.
+Join the robot router's 5 GHz network. In Settings, connect to **192.168.8.172**,
+UDP **4210**, or Find if DHCP has changed the IP. Both router bands must allow
+clients to communicate. Beacon RSSI is available in BLE mode; camera modes free
+BLE memory and display Scan off rather than claiming live beacon visibility.
 
-For gamepad input, add the browser as a non-Steam game, open the local controller
-page in it, and choose Steam Input's **Gamepad** template. Keep the bridge running
-on the same Deck. Browser/gamepad support still needs verification on the physical
-Deck; the page shows “Gamepad ready” when a standard-mapped gamepad is detected.
-Touch/mouse controls work without a gamepad. Steam+X opens the Deck's keyboard.
+Settings → **Update app** fetches `origin/main`, requires an acknowledged stop
+when a fish is selected, and restarts through the launcher. Local edits/commits
+block updates. Dependencies refresh on restart. Firmware is not flashed.
+Existing pool geometry/calibration stays in `~/.config/flapper/pool.json`.
+Native connection/device settings are in `~/.config/flapper/native.json`.
+Browser-only settings are not automatically imported; reconnect and Find beacons
+once when migrating. Logs: `~/.local/state/flapper/controller.log`.
 
-1. Enter the fish IP or **Find robots**, choose a result, then **Connect**.
-2. Select one of the four modes. BLE mode initially listens without swimming.
-3. For manual swimming, hold **A** (left stick steers) or **Hold to swim**.
-   **B**, **Space**, or **STOP** stops the tail. Losing focus, releasing the control,
-   or losing the controller stops manual motion; firmware expires missing `drive`
-   updates after 750 ms. These safeguards apply to the new `drive` command, not
-   the legacy latched `flap` command available in the advanced console.
-4. Set strength, frequency, steering, and bias type. The advanced console exposes
-   every existing firmware command, including calibration, boot mode, and power settings.
-5. Select a camera mode before opening video. Manual/BLE modes turn the camera off.
-
-The Android app has the same four modes, BLE selection/arrival threshold/telemetry,
-and continuously refreshed manual drive with the same firmware timeout. Manual
-drive stops when the app goes into the background. Pool editing is on the Deck.
+Desktop launch: `bash tools/launch_deck.sh --windowed`.
+The old browser controller remains a legacy fallback (`tools/start_deck.sh`).
 
 ## Straight-swimming trim and reversed steering
 
 Update the S3 fish firmware and the Deck controller (or Android app 1.2). Open
-**Straight-swimming trim**. Left/right reversal is now saved on the fish and applies
+**Settings → Steering**. Left/right reversal is now saved on the fish and applies
 in every mode; clients send logical turns without also reversing them locally.
 Update older clients that still have a local flip setting to avoid double reversal.
 
 1. Start with trim zero and low strength. Check left and right turns. If they are
-   reversed, enable **Reverse left / right** and select **Apply & save steering**.
+   reversed, enable **Reverse left / right** and select **Save steering**.
 2. Center the steering command, swim briefly, then stop. If the fish curves, adjust
    trim by a small amount (for example 2–5), apply/save, and test again.
 3. Repeat until the fish swims as straight as practical at your chosen frequency
    and strength. Retest after changing stroke bias mode, tail hardware or tuning.
 
 Applying stops motion, centers the logical steering command and saves to the
-fish's flash. Resume with Hold to swim / Android manual control. **Set trim to zero**
-only changes the form until applied. Trim ranges from -50 to +50. The motor applies
+fish's flash. Resume with Swim / Android manual control. Slider changes apply only
+after Save steering. Trim ranges from -50 to +50. The motor applies
 `trim + (reversed ? -command : command)`, limited to -100 through +100, in Manual,
 Yellow, AprilTag and BLE modes. Trim is a physical neutral correction: reversing
 turns does not reverse the trim. It does not estimate heading or guarantee a straight
@@ -229,11 +227,11 @@ settings default to zero trim and normal steering.
 
 Enter width and height in metres. Coordinates start at the pool's top-left: +X right,
 +Y down. Enter each board's unique ID and its measured X/Y position, then choose
-**Save pool & positions**. The default three-beacon layout is an example; replace it
-with your actual pool dimensions and installation. Save location:
-`~/.config/flapper/pool.json` (override with `--config`).
+**Save position** in that beacon’s dialog. Set dimensions in **Beacons → Pool → Edit**.
+The initial five-beacon layout is only an example; enter measured positions.
+Save location: `~/.config/flapper/pool.json`.
 
-Choose a destination and **Swim toward beacon**. The fish uses that beacon's
+Choose a destination and **Swim to beacon**. The fish uses that beacon's
 filtered BLE signal strength to probe forward and turn if the signal worsens.
 It stops when the signal is lost for 3 seconds or the configured arrival threshold
 is exceeded continuously for 2 seconds. Arrival latches until a new destination
@@ -243,7 +241,7 @@ autonomous modes; use STOP before leaving an autonomous run unattended.
 The map marks the configured beacon locations. With at least three fresh,
 non-collinear beacons it can also display a **rough RSSI-derived** fish position.
 Calibrate each anchor's `RSSI at 1 m` and path exponent for your setup. The fit
-residual is displayed; it is not a bound on position error. Missing/collinear data
+residual is not a bound on position error. Missing/collinear data
 and estimates outside the pool are rejected rather than clamped into a plausible position.
 
 BLE RSSI does not measure heading. At bathtub scale, reflections and water can
@@ -267,16 +265,16 @@ inconsistent range fits are hidden, and missing telemetry clears the displayed
 position instead of predicting movement. Filtering adds lag; a smooth track is
 still not proof of accuracy. Homing remains onboard RSSI homing, not XY navigation.
 
-On the Deck, open **Beacon calibration** below the existing controls:
+On the Deck, select BLE, then **Beacons → beacon ID → Calibrate**:
 
 1. Connect to the fish and save the correct pool layout and beacon IDs.
 2. Choose a beacon and hold the fish still at a measured antenna-to-antenna
    distance. Keep the operating antenna height and orientation consistent.
-3. Enter that distance and select **Capture stationary readings**. Swimming stops;
+3. Enter that distance and select **Capture**. Swimming stops;
    BLE mode starts. Allow about 8–16 seconds for settling and collection.
 4. Repeat at three or more distances if possible. Two are the minimum, with the
    farthest at least twice the nearest; for example 0.3, 0.6 and 0.9 metres.
-5. Select **Fit & save calibration**. The Deck estimates RSSI at one metre and
+5. Select **Save calibration**. The Deck estimates RSSI at one metre and
    path exponent for that beacon, validates them, and saves them in `pool.json`.
 6. Repeat for each beacon and validate the map at known positions not used for
    calibration. Recalibrate after changing transmit power or antenna placement.
@@ -284,9 +282,9 @@ On the Deck, open **Beacon calibration** below the existing controls:
 Each capture needs at least eight fresh readings. Unstable captures, insufficient
 distance separation, implausible fits, and contradictory measurements are rejected.
 Capture variation is measured from firmware-filtered telemetry, not raw packets.
-Captured rows last until page reload/reconnection; fitted settings persist across
-restarts. STOP cancels an in-progress capture and discards it; the read-only collection
-request may finish before the controls unlock. No capture or fit starts homing.
+Captured samples last until the calibration dialog closes; fitted settings persist
+across restarts. B closes the dialog and stops the fish; the read-only collection
+may finish in the background, but its result is discarded. No capture or fit starts homing.
 This is distance-model calibration, not a surveyed XY fingerprint map.
 
 ## Added protocol
@@ -306,6 +304,7 @@ payload, IDs 1–16, and carries no Wi-Fi credentials.
 ## Verification
 
 ```sh
+python -m pip install -r tools/deck-requirements.txt
 python -m unittest discover -s tests -v
 node tests/test_deck_controls.cjs
 g++ -std=c++17 -O2 tests/test_square.cpp -o tests/test_square

@@ -2,6 +2,10 @@
 
 Wireless control over Wi-Fi UDP with four modes: Manual, AprilTag, Yellow square, and BLE beacon homing.
 
+The Steam Deck app is native Qt/SDL: three fixed screens, direct gamepad/D-pad
+input, trackpad mouse controls, and live beacon RSSI. Existing installations:
+`git pull --ff-only origin main`, then `bash tools/install_deck.sh`.
+
 See [Steam Deck, beacon and pool setup](STEAM_DECK.md) for the Steam Deck controller, saved straight-swimming trim and steering reversal, pool dimensions and beacon coordinates, shared Wi-Fi setup, WROOM-32E / C6 beacon firmware builds, and Android updates.
 
 ## Build / flash

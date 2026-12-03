@@ -1,0 +1,796 @@
+#!/usr/bin/env python3
+"""Flapper: native Qt controls, SDL gamepad input, direct UDP. No browser/server."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import json
+import math
+import os
+from pathlib import Path
+import sys
+import threading
+import time
+from urllib.request import urlopen
+
+os.environ.setdefault('PYGAME_HIDE_SUPPORT_PROMPT', '1')
+os.environ.setdefault('SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS', '1')
+from PySide6.QtCore import Qt, QTimer, Signal, QObject, QPointF, QRectF
+from PySide6.QtGui import QColor, QPainter, QPen, QPixmap, QKeyEvent, QFontDatabase
+from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
+    QPushButton, QStackedWidget, QSlider, QLineEdit, QSpinBox, QDoubleSpinBox,
+    QCheckBox, QDialog, QFormLayout, QComboBox, QProgressBar, QFrame)
+
+from deck_native_core import DriveIntent, RobotLink, Telemetry, resize_beacons, write_json
+from deck_server import (DEFAULT_LAYOUT, PositionTracker, capture_calibration, discover,
+                         exchange, fit_calibration, robot_address, update_controller, validate_layout)
+
+STYLE = '''
+* {font-family: "Segoe UI", "Noto Sans", sans-serif; font-size: 18px; color: #e0e3e8;}
+QWidget {background: #0f1418;}
+QFrame#card {background: #192127; border-radius: 28px;}
+QFrame#card QLabel, QFrame#card QWidget#transparent {background: transparent;}
+QLabel#title {font-size: 32px; font-weight: 650;}
+QLabel#heading {font-size: 24px; font-weight: 600;}
+QLabel#muted {color: #a6b4c0; font-size: 16px;}
+QLabel#notice {color: #98cbff; font-size: 16px;}
+QPushButton {background: #263640; border: 2px solid transparent; border-radius: 22px; padding: 10px 20px; min-height: 30px;}
+QPushButton:hover {background: #344c5b;}
+QPushButton:checked, QPushButton#primary {background: #98cbff; color: #003354;}
+QPushButton:focus, QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {border: 2px solid #e0f1ff;}
+QPushButton:pressed {background: #cde5ff; color: #001d32;}
+QPushButton#stop {background: #ffb4ab; color: #690005; font-weight: 700;}
+QPushButton:disabled {color: #687783; background: #222a30;}
+QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {background: #26323b; border: 2px solid transparent; border-radius: 14px; padding: 10px; min-height: 28px;}
+QComboBox QAbstractItemView {background: #26323b; selection-background-color: #004a77;}
+QSlider {min-height: 38px; background: #192127;}
+QSlider::groove:horizontal {height: 8px; background: #3e4d59; border-radius: 4px;}
+QSlider::sub-page:horizontal {background: #98cbff; border-radius: 4px;}
+QSlider::handle:horizontal {width: 24px; margin: -9px 0; background: #98cbff; border-radius: 12px;}
+QSlider:focus::handle:horizontal {background: #ffffff;}
+QCheckBox {spacing: 14px; padding: 10px; background: transparent;}
+QCheckBox::indicator {width: 26px; height: 26px; border: 2px solid #a6b4c0; border-radius: 8px; background: #263640;}
+QCheckBox::indicator:checked {background: #98cbff; border-color: #98cbff;}
+QCheckBox::indicator:focus {border-color: #ffffff;}
+QProgressBar {background: #34434e; border: 0; border-radius: 4px; max-height: 8px;}
+QProgressBar::chunk {background: #98cbff; border-radius: 4px;}
+QDialog {background: #192127;}
+'''
+
+
+def label(text, role=None):
+    widget = QLabel(text)
+    if role: widget.setObjectName(role)
+    return widget
+
+
+def button(text, callback=None, role=None):
+    widget = QPushButton(text)
+    widget.setFocusPolicy(Qt.StrongFocus)
+    if role: widget.setObjectName(role)
+    if callback: widget.clicked.connect(lambda _=False: callback())
+    return widget
+
+
+def row(*widgets):
+    box = QHBoxLayout(); box.setSpacing(12)
+    for widget in widgets: box.addWidget(widget)
+    return box
+
+
+def card():
+    widget = QFrame(); widget.setObjectName('card')
+    layout = QVBoxLayout(widget); layout.setContentsMargins(24, 22, 24, 22); layout.setSpacing(16)
+    return widget, layout
+
+
+def number(value, low, high, decimals=0):
+    widget = QDoubleSpinBox() if decimals else QSpinBox()
+    widget.setRange(low, high)
+    if decimals: widget.setDecimals(decimals); widget.setSingleStep(.1)
+    widget.setValue(value)
+    return widget
+
+
+class Events(QObject):
+    robot = Signal(str, str, str)
+    result = Signal(object, object, str)
+
+
+class MaterialSlider(QSlider):
+    def paintEvent(self, _):
+        p = QPainter(self); p.setRenderHint(QPainter.Antialiasing)
+        left, right, y = 14, self.width()-14, self.height()/2
+        x = left+(right-left)*(self.value()-self.minimum())/max(1,self.maximum()-self.minimum())
+        p.setPen(QPen(QColor('#3e4d59'),8,Qt.SolidLine,Qt.RoundCap)); p.drawLine(QPointF(left,y),QPointF(right,y))
+        p.setPen(QPen(QColor('#98cbff'),8,Qt.SolidLine,Qt.RoundCap)); p.drawLine(QPointF(left,y),QPointF(x,y))
+        p.setPen(QPen(QColor('#ffffff'),2) if self.hasFocus() else Qt.NoPen)
+        p.setBrush(QColor('#98cbff')); p.drawEllipse(QPointF(x,y),12,12)
+
+    def mousePressEvent(self,event):
+        if event.button() == Qt.LeftButton:
+            self.setFocus(); self.setSliderDown(True); self.mouseMoveEvent(event)
+
+    def mouseMoveEvent(self,event):
+        if self.isSliderDown():
+            fraction = max(0,min(1,(event.position().x()-14)/max(1,self.width()-28)))
+            self.setValue(round(self.minimum()+fraction*(self.maximum()-self.minimum())))
+
+    def mouseReleaseEvent(self,event):
+        self.setSliderDown(False)
+
+
+class Pad(QWidget):
+    changed = Signal(float, float, bool)
+
+    def __init__(self):
+        super().__init__()
+        self.x = self.y = 0
+        self.held = False
+        self.setMinimumSize(220, 220)
+        self.setObjectName('transparent')
+
+    def paintEvent(self, _):
+        p = QPainter(self); p.setRenderHint(QPainter.Antialiasing)
+        center = QPointF(self.width()/2, self.height()/2)
+        p.fillRect(self.rect(),QColor('#192127'))
+        radius = min(self.width(), self.height())*.40
+        p.setPen(QPen(QColor('#3c5263'), 2)); p.setBrush(QColor('#1e2e39'))
+        p.drawEllipse(center, radius, radius)
+        p.drawLine(center+QPointF(-radius*.75, 0), center+QPointF(radius*.75, 0))
+        p.drawLine(center+QPointF(0, -radius*.75), center+QPointF(0, radius*.75))
+        p.setPen(Qt.NoPen); p.setBrush(QColor('#98cbff'))
+        p.drawEllipse(center+QPointF(self.x*radius*.65, self.y*radius*.65), 32, 32)
+
+    def move(self, event):
+        radius = min(self.width(), self.height())*.4
+        self.x = max(-1, min(1, (event.position().x()-self.width()/2)/radius))
+        self.y = max(-1, min(1, (event.position().y()-self.height()/2)/radius))
+        self.changed.emit(self.x, self.y, True); self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton: self.held = True; self.move(event)
+
+    def mouseMoveEvent(self, event):
+        if self.held: self.move(event)
+
+    def mouseReleaseEvent(self, _):
+        self.held = False; self.x = self.y = 0
+        self.changed.emit(0, 0, False); self.update()
+
+
+class PoolMap(QWidget):
+    def __init__(self, app):
+        super().__init__(); self.app = app; self.setMinimumHeight(180)
+
+    def paintEvent(self, _):
+        p = QPainter(self); p.setRenderHint(QPainter.Antialiasing)
+        layout = self.app.layout_data
+        p.fillRect(self.rect(),QColor('#192127'))
+        width, height = layout['width'], layout['height']
+        scale = min((self.width()-60)/width, (self.height()-60)/height)
+        ox, oy = (self.width()-width*scale)/2, (self.height()-height*scale)/2
+        p.setPen(QPen(QColor('#3f6374'), 2)); p.setBrush(QColor('#102b3e'))
+        p.drawRoundedRect(QRectF(ox, oy, width*scale, height*scale), 16, 16)
+        for anchor in layout['beacons']:
+            x, y = ox+anchor['x']*scale, oy+anchor['y']*scale
+            live = self.app.mode == 'ble' and self.app.telemetry.beacon(anchor['id']) is not None
+            p.setBrush(QColor('#98cbff' if live else '#52616d')); p.setPen(Qt.NoPen)
+            p.drawEllipse(QPointF(x, y), 15, 15)
+            p.setPen(QColor('#001d32' if live else '#ffffff'))
+            p.drawText(QRectF(x-15, y-15, 30, 30), Qt.AlignCenter, str(anchor['id']))
+        estimate = self.app.position
+        if estimate and estimate.get('valid'):
+            p.setPen(Qt.NoPen); p.setBrush(QColor('#59dbc4'))
+            p.drawEllipse(QPointF(ox+estimate['x']*scale, oy+estimate['y']*scale), 9, 9)
+
+
+class Gamepad:
+    """SDL handles Steam Input's virtual pad; raw joystick fallback remains usable."""
+    def __init__(self, preferred=''):
+        import pygame
+        from pygame._sdl2 import controller
+        self.pg, self.api = pygame, controller
+        pygame.display.init(); pygame.joystick.init(); controller.init()
+        self.device = None; self.mapped = False; self.last_scan = 0
+        self.preferred = preferred; self.guid = ''
+        self.name = 'No controller'
+
+    def devices(self):
+        result = []
+        for i in range(self.pg.joystick.get_count()):
+            try:
+                joystick = self.pg.joystick.Joystick(i)
+                result.append((i,joystick.get_name(),joystick.get_guid(),self.api.is_controller(i)))
+            except self.pg.error: continue
+        return result
+
+    def select(self, guid):
+        if self.device:
+            try: self.device.quit()
+            except self.pg.error: pass
+        self.preferred = guid; self.device = None; self.last_scan = 0
+
+    def sample(self):
+        pg = self.pg
+        pg.event.pump()
+        # Drain events so hotplug traffic cannot fill SDL's queue.
+        pg.event.get()
+        if self.device:
+            try:
+                attached = self.device.attached() if self.mapped else self.device.get_init()
+                if not attached: self.device = None
+            except pg.error: self.device = None
+        if time.monotonic()-self.last_scan > 1:
+            self.last_scan = time.monotonic()
+            devices = sorted(self.devices(),key=lambda d:(d[2] != self.preferred,not d[3],d[0]))
+            # A mouse emulator can occupy joystick 0. Prefer Steam's mapped gamepad.
+            if devices and self.device and devices[0][2] != self.guid and not self.mapped and devices[0][3]:
+                self.device.quit(); self.device = None
+            for i,name,guid,mapped in devices if not self.device else []:
+                try:
+                    self.mapped = mapped
+                    self.device = self.api.Controller(i) if self.mapped else pg.joystick.Joystick(i)
+                    self.name, self.guid = name, guid
+                    break
+                except pg.error: continue
+        if not self.device:
+            self.name = 'No controller'; return 0., 0., set(), False
+        try:
+            if self.mapped:
+                x = self.device.get_axis(pg.CONTROLLER_AXIS_LEFTX)/32768
+                y = self.device.get_axis(pg.CONTROLLER_AXIS_LEFTY)/32768
+                mapping = {'a':pg.CONTROLLER_BUTTON_A, 'b':pg.CONTROLLER_BUTTON_B,
+                    'left':pg.CONTROLLER_BUTTON_DPAD_LEFT, 'right':pg.CONTROLLER_BUTTON_DPAD_RIGHT,
+                    'up':pg.CONTROLLER_BUTTON_DPAD_UP, 'down':pg.CONTROLLER_BUTTON_DPAD_DOWN,
+                    'lb':pg.CONTROLLER_BUTTON_LEFTSHOULDER, 'rb':pg.CONTROLLER_BUTTON_RIGHTSHOULDER}
+                buttons = {name for name, key in mapping.items() if self.device.get_button(key)}
+            else:
+                x = self.device.get_axis(0) if self.device.get_numaxes() else 0
+                y = self.device.get_axis(1) if self.device.get_numaxes() > 1 else 0
+                buttons = {name for name, i in [('a',0),('b',1),('lb',4),('rb',5)]
+                           if i < self.device.get_numbuttons() and self.device.get_button(i)}
+                hx, hy = self.device.get_hat(0) if self.device.get_numhats() else (0, 0)
+                if hx: buttons.add('right' if hx > 0 else 'left')
+                if hy: buttons.add('up' if hy > 0 else 'down')
+            return x, y, buttons, True
+        except pg.error:
+            self.device = None; return 0., 0., set(), False
+
+
+class Flapper(QWidget):
+    def __init__(self, config_dir=None, preview=False):
+        super().__init__()
+        self.setWindowTitle('Flapper'); self.resize(1280, 800); self.setMinimumSize(1000, 680)
+        self.config_dir = Path(config_dir or Path.home()/'.config/flapper')
+        self.preview = preview
+        self.prefs = self.load('native.json', {'ip':'192.168.8.172','port':4210})
+        saved_layout = self.load('pool.json', None)
+        self.layout_data = validate_layout(saved_layout) if saved_layout else resize_beacons(DEFAULT_LAYOUT, 5)
+        self.telemetry = Telemetry(); self.tracker = PositionTracker(); self.position = None
+        self.intent = DriveIntent(); self.connected = False; self.mode = 'manual'
+        self.touch = (0., 0., False); self.swim_held = False; self.previous = set()
+        self.page = 0; self.beacon_page = 0; self.video_busy = False; self.active = True
+        self.updating = False; self.calibrating = False; self.last_move = 0; self.last_frame = 0
+        self.closing = threading.Event()
+        self.events = Events(); self.events.robot.connect(self.on_robot); self.events.result.connect(self.on_result)
+        self.pool = ThreadPoolExecutor(max_workers=3)
+        self.link = RobotLink(self.events.robot.emit)
+        self.gamepad = None
+        if not preview:
+            try: self.gamepad = Gamepad(self.prefs.get('controller_guid',''))
+            except Exception as exc: self.input_error = str(exc)
+        self.beacon_addresses = self.prefs.get('beacons', {})
+        self.build()
+        self.timer = QTimer(self); self.timer.timeout.connect(self.tick); self.timer.start(33)
+        QApplication.instance().applicationStateChanged.connect(self.app_state)
+        self.setStyleSheet(STYLE)
+        if not preview: QTimer.singleShot(200, self.connect_robot)
+
+    def load(self, name, fallback):
+        try: return json.loads((self.config_dir/name).read_text(encoding='utf-8'))
+        except (OSError, ValueError): return fallback
+
+    def save(self):
+        self.prefs.update(ip=self.ip.text().strip(), port=self.port.value(), beacons=self.beacon_addresses)
+        write_json(self.config_dir/'native.json', self.prefs)
+
+    def task(self, function, callback):
+        future = self.pool.submit(function)
+        def done(f):
+            try: result, error = f.result(), ''
+            except Exception as exc: result, error = None, str(exc) or 'No reply'
+            self.events.result.emit(callback, result, error)
+        future.add_done_callback(done)
+
+    def on_result(self, callback, result, error):
+        if self.closing.is_set(): return
+        callback(result, error)
+
+    def build(self):
+        root = QVBoxLayout(self); root.setContentsMargins(28, 20, 28, 18); root.setSpacing(16)
+        self.connection = label('Offline', 'muted')
+        self.stop_button = button('B  Stop', self.stop, 'stop'); self.stop_button.setMinimumWidth(150)
+        header = row(label('Flapper', 'title')); header.addStretch(); header.addWidget(self.connection); header.addSpacing(20); header.addWidget(self.stop_button)
+        root.addLayout(header)
+        self.nav = []
+        navigation = QHBoxLayout(); navigation.setSpacing(12)
+        for i, text in enumerate(['Drive', 'Beacons', 'Settings']):
+            b = button(text, lambda i=i: self.set_page(i)); b.setCheckable(True)
+            navigation.addWidget(b); self.nav.append(b)
+        root.addLayout(navigation)
+        self.pages = QStackedWidget(); root.addWidget(self.pages, 1)
+        self.build_drive(); self.build_beacons(); self.build_settings()
+        self.notice = label('', 'notice'); self.notice.setMinimumHeight(24)
+        self.input_hint = label('D-pad Navigate    A Select    B Stop / Back', 'muted')
+        footer = row(self.notice); footer.addStretch(); footer.addWidget(self.input_hint); root.addLayout(footer)
+        self.set_page(0, initial=True)
+
+    def build_drive(self):
+        page = QWidget(); layout = QVBoxLayout(page); layout.setContentsMargins(0, 0, 0, 0); layout.setSpacing(16)
+        modes = QHBoxLayout(); self.mode_buttons = {}
+        for name, command in [('Manual','manual'),('AprilTag','tag'),('Yellow','yellow'),('BLE','ble')]:
+            b = button(name, lambda c=command: self.set_mode(c)); b.setCheckable(True)
+            self.mode_buttons[command] = b; modes.addWidget(b)
+        layout.addLayout(modes)
+        content = QHBoxLayout(); content.setSpacing(16)
+        controls, box = card(); controls.setMaximumWidth(390)
+        self.strength_value = label('Strength 45%', 'heading'); box.addWidget(self.strength_value)
+        self.strength = MaterialSlider(Qt.Horizontal); self.strength.setRange(0, 100); self.strength.setValue(45)
+        self.strength.valueChanged.connect(lambda n: self.strength_value.setText(f'Strength {n}%')); box.addWidget(self.strength)
+        self.frequency = number(2.5, .2, 20, 1); box.addLayout(row(label('Frequency'), self.frequency))
+        box.addStretch()
+        self.swim = button('A  Swim', role='primary'); self.swim.setMinimumHeight(70)
+        self.swim.pressed.connect(lambda: self.hold(True)); self.swim.released.connect(lambda: self.hold(False)); box.addWidget(self.swim)
+        self.target = QComboBox(); self.fill_targets()
+        self.go = button('Swim to beacon', self.go_beacon, 'primary')
+        box.addWidget(self.target); box.addWidget(self.go)
+        self.state_label = label('Stopped', 'muted'); box.addWidget(self.state_label)
+        content.addWidget(controls, 2)
+        visual, box = card(); self.visual = QStackedWidget()
+        self.pad = Pad(); self.pad.changed.connect(self.pad_changed); self.visual.addWidget(self.pad)
+        self.camera = label('Camera'); self.camera.setAlignment(Qt.AlignCenter); self.camera.setMinimumSize(300, 220); self.visual.addWidget(self.camera)
+        self.drive_map = PoolMap(self); self.visual.addWidget(self.drive_map)
+        box.addWidget(self.visual, 1); content.addWidget(visual, 3)
+        layout.addLayout(content, 1); self.pages.addWidget(page)
+        self.show_mode()
+
+    def build_beacons(self):
+        page = QWidget(); body = QHBoxLayout(page); body.setContentsMargins(0, 0, 0, 0); body.setSpacing(16)
+        signals, box = card()
+        self.visibility = label('0 / 5 visible', 'heading'); self.scan_button = button('Scan', lambda: self.set_mode('ble'))
+        box.addLayout(row(self.visibility, self.scan_button))
+        self.beacon_rows = []
+        for _ in range(6):
+            group = QWidget(); group.setObjectName('transparent'); line = QHBoxLayout(group); line.setContentsMargins(0, 0, 0, 0)
+            name = button('1'); name.setFixedWidth(74); name.setStyleSheet('padding: 5px; min-height: 26px;')
+            name.clicked.connect(lambda _=False,b=name:self.beacon_dialog(int(b.text())))
+            signal = QProgressBar(); signal.setRange(0, 100); signal.setTextVisible(False)
+            value = label('—', 'muted'); value.setMinimumWidth(100); value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            line.addWidget(name); line.addWidget(signal, 1); line.addWidget(value)
+            box.addWidget(group); self.beacon_rows.append((group, name, signal, value))
+        box.addStretch()
+        self.previous_page = button('‹', lambda: self.change_beacon_page(-1)); self.next_page = button('›', lambda: self.change_beacon_page(1))
+        self.pager = label('1 / 1', 'muted'); box.addLayout(row(self.previous_page, self.pager, self.next_page))
+        body.addWidget(signals, 1)
+        map_card, box = card(); box.addLayout(row(label('Pool', 'heading'), button('Edit', self.pool_dialog)))
+        self.pool_map = PoolMap(self); box.addWidget(self.pool_map, 1)
+        self.position_label = label('RSSI position —', 'muted'); box.addWidget(self.position_label)
+        self.count = number(len(self.layout_data['beacons']), 1, 16); self.count.valueChanged.connect(self.change_count)
+        box.addLayout(row(label('Beacons'), self.count))
+        box.addWidget(button('Find beacons on Wi-Fi', self.find_beacons)); body.addWidget(map_card, 1)
+        self.pages.addWidget(page); self.render_beacons()
+
+    def build_settings(self):
+        page = QWidget(); body = QHBoxLayout(page); body.setContentsMargins(0, 0, 0, 0); body.setSpacing(16)
+        left, box = card(); box.addWidget(label('Fish', 'heading'))
+        self.ip = QLineEdit(self.prefs['ip']); self.ip.setPlaceholderText('IP address')
+        self.port = number(self.prefs.get('port', 4210), 1024, 65535)
+        box.addLayout(row(self.ip, self.port)); box.addLayout(row(button('Connect', self.connect_robot, 'primary'), button('Find', self.find_fish)))
+        self.poll = number(10, 1, 3600); box.addLayout(row(label('Wake interval · s'), self.poll))
+        box.addLayout(row(button('Sleep', self.sleep_fish), button('Wake', self.wake_fish)))
+        box.addStretch(); box.addWidget(button('Controller', self.input_dialog)); box.addWidget(button('Advanced', self.advanced_dialog))
+        body.addWidget(left, 1)
+        right, box = card(); box.addWidget(label('Steering', 'heading'))
+        self.trim_label = label('Trim 0'); self.trim = MaterialSlider(Qt.Horizontal); self.trim.setRange(-50,50)
+        self.trim.valueChanged.connect(lambda n: self.trim_label.setText(f'Trim {n:+d}'))
+        box.addWidget(self.trim_label); box.addWidget(self.trim)
+        self.reverse = QCheckBox('Reverse left / right'); box.addWidget(self.reverse)
+        box.addWidget(button('Save steering', self.save_steering, 'primary')); box.addStretch()
+        self.update_button = button('Update app', self.update_app); box.addWidget(self.update_button)
+        box.addWidget(button('Exit', self.close)); body.addWidget(right, 1); self.pages.addWidget(page)
+
+    def fill_targets(self):
+        if not hasattr(self, 'target'): return
+        self.target.clear()
+        for a in self.layout_data['beacons']: self.target.addItem(f"Beacon {a['id']}", a['id'])
+
+    def show_mode(self):
+        for command, b in self.mode_buttons.items(): b.setChecked(command == self.mode)
+        manual = self.mode == 'manual'
+        self.swim.setVisible(manual); self.target.setVisible(self.mode == 'ble'); self.go.setVisible(self.mode == 'ble')
+        self.visual.setCurrentIndex(0 if manual else 2 if self.mode == 'ble' else 1)
+
+    def set_page(self, page, initial=False):
+        if not initial and self.intent.was_driving: self.stop()
+        self.intent.reset(); self.swim_held = False; self.page = page; self.pages.setCurrentIndex(page)
+        for i, b in enumerate(self.nav): b.setChecked(i == page)
+        if page == 0: self.swim.setFocus() if self.mode == 'manual' else self.mode_buttons[self.mode].setFocus()
+        else: self.nav[page].setFocus()
+
+    def message(self, text):
+        self.notice.setText(text[:110])
+
+    def connect_robot(self):
+        try: ip = robot_address(self.ip.text().strip())
+        except ValueError: self.message('Enter a valid fish IP'); return
+        if self.link.endpoint and self.link.endpoint != (ip, self.port.value()) and self.connected:
+            self.message('Stop the current fish before changing its address')
+            self.stop(); self.connected = False; return
+        self.save(); self.connected = False; self.intent.reset(); self.link.connect(ip, self.port.value())
+        self.message('Connecting…')
+
+    def on_robot(self, kind, reply, error):
+        if error:
+            if kind == 'update-stop': self.updating = False; self.update_button.setEnabled(True)
+            if kind.startswith('mode:'): self.mode = self.telemetry.fields.get('control','manual'); self.show_mode()
+            if kind in ('drive','status','connect'): self.connected = False; self.intent.reset()
+            if kind != 'status': self.message(error)
+            return
+        if kind in ('status', 'connect'):
+            self.connected = True; self.telemetry.update(reply)
+            self.mode = self.telemetry.fields.get('control', 'manual'); self.show_mode()
+            self.state_label.setText({'standby':'Stopped','flap':'Swimming','tag':'AprilTag','track':'Yellow','beacon':'BLE','sleep':'Sleeping'}.get(self.telemetry.fields.get('state'), ''))
+            self.position = self.tracker.update(self.layout_data, self.telemetry.readings)
+            if kind == 'connect':
+                self.message(''); self.trim.setValue(int(self.telemetry.fields.get('trim',0)))
+                self.reverse.setChecked(self.telemetry.fields.get('reverse') == '1')
+                self.poll.setValue(int(self.telemetry.fields.get('poll',10)))
+        elif kind.startswith('mode:'):
+            self.mode = kind.split(':')[1]; self.intent.reset(); self.show_mode(); self.message('')
+            self.camera.clear(); self.camera.setText('Camera')
+        elif kind in ('stop','drive'): pass
+        elif kind == 'update-stop': self.perform_update()
+        else: self.message(reply.removeprefix('ok '))
+
+    def set_mode(self, mode):
+        if not self.connected or self.updating: self.message('Connect the fish first'); return
+        self.intent.reset(); self.swim_held = False; self.mode = mode; self.show_mode()
+        self.link.command(mode, 'mode:'+mode)
+
+    def stop(self):
+        self.intent.reset(); self.swim_held = False; self.touch = (0.,0.,False)
+        self.link.command('standby', 'stop'); self.mode = 'manual'; self.show_mode()
+
+    def hold(self, held):
+        self.swim_held = held
+
+    def pad_changed(self, x, y, held):
+        self.touch = x, y, held
+
+    def go_beacon(self):
+        if self.connected and not self.updating: self.link.command(f'beacon {self.target.currentData()}')
+
+    def tick(self):
+        now = time.monotonic()
+        online = self.connected and now-self.telemetry.received < 2.5
+        if not online or self.mode != 'ble': self.position = None
+        self.connection.setText('Online' if online else 'Offline')
+        x, y, buttons, attached = self.gamepad.sample() if self.gamepad else (0.,0.,set(),False)
+        presses = buttons-self.previous; self.previous = buttons
+        dialog = QApplication.activeModalWidget()
+        if self.active:
+            if 'b' in presses:
+                if dialog: dialog.reject()
+                self.stop()
+            for direction in ('left','right','up','down'):
+                if direction in presses: self.navigate(direction)
+            if 'lb' in presses and not dialog: self.set_page((self.page+1)%3)
+            if 'rb' in presses and not dialog and self.page == 0:
+                modes = ['manual','tag','yellow','ble']; self.set_mode(modes[(modes.index(self.mode)+1)%4])
+            if 'a' in presses and QApplication.activePopupWidget():
+                QApplication.sendEvent(QApplication.focusWidget(),QKeyEvent(QKeyEvent.KeyPress,Qt.Key_Return,Qt.NoModifier))
+            elif 'a' in presses and QApplication.focusWidget() is not self.swim:
+                focus = QApplication.focusWidget()
+                if isinstance(focus, QPushButton): focus.click()
+                elif isinstance(focus, QCheckBox): focus.toggle()
+                elif isinstance(focus, QComboBox): focus.showPopup()
+        gp_swim = 'a' in buttons and QApplication.focusWidget() is self.swim and attached
+        if self.touch[2]: x,y = self.touch[:2]
+        if not self.touch[2]: self.pad.x, self.pad.y = x,y; self.pad.update()
+        allowed = online and self.active and not dialog and not QApplication.activePopupWidget() and self.page == 0 and self.mode == 'manual' and not self.updating and not self.calibrating
+        command = self.intent.sample(x,y,gp_swim or self.swim_held,allowed,self.strength.value(),self.frequency.value())
+        if command and (command == 'standby' or now-self.last_move > .12):
+            self.link.movement(command); self.last_move = now
+        self.render_beacons(); self.pool_map.update(); self.drive_map.update()
+        if self.position and self.position.get('valid') and online and self.mode == 'ble':
+            self.position_label.setText(f"RSSI estimate · {self.position['x']:.2f}, {self.position['y']:.2f} m")
+        else: self.position_label.setText('RSSI position —')
+        if online and self.mode in ('tag','yellow') and self.page == 0 and not self.video_busy and now-self.last_frame > .2:
+            self.video_busy = True; self.last_frame = now; ip = self.link.endpoint[0]; mode = self.mode
+            def capture():
+                with urlopen('http://'+ip+'/capture', timeout=1.5) as response: return response.read(2_000_000)
+            def frame(data,error):
+                self.video_busy = False
+                if mode != self.mode: return
+                if error: self.camera.setText('Camera unavailable'); return
+                pixmap = QPixmap()
+                if pixmap.loadFromData(data): self.camera.setPixmap(pixmap.scaled(self.camera.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            self.task(capture,frame)
+
+    def app_state(self, state):
+        self.active = state == Qt.ApplicationActive
+        if not self.active:
+            if self.intent.was_driving: self.stop()
+            self.intent.reset(); self.swim_held = False; self.touch = (0.,0.,False)
+
+    def navigate(self, direction):
+        focus = QApplication.focusWidget()
+        if QApplication.activePopupWidget() and focus:
+            key = {'up':Qt.Key_Up,'down':Qt.Key_Down,'left':Qt.Key_Left,'right':Qt.Key_Right}[direction]
+            QApplication.sendEvent(focus,QKeyEvent(QKeyEvent.KeyPress,key,Qt.NoModifier)); return
+        # Horizontal D-pad adjusts focused values; vertical D-pad moves focus.
+        if direction in ('left','right') and isinstance(focus, (QSlider,QSpinBox,QDoubleSpinBox,QComboBox)):
+            key = Qt.Key_Left if direction == 'left' else Qt.Key_Right
+            if isinstance(focus,(QSpinBox,QDoubleSpinBox,QComboBox)): key = Qt.Key_Down if direction == 'left' else Qt.Key_Up
+            QApplication.sendEvent(focus, QKeyEvent(QKeyEvent.KeyPress,key,Qt.NoModifier)); return
+        scope = QApplication.activeModalWidget() or self
+        candidates = [w for w in scope.findChildren(QWidget) if w.isVisible() and w.isEnabled()
+                      and w.focusPolicy() & Qt.TabFocus
+                      and not (isinstance(w,QLineEdit) and isinstance(w.parent(),(QSpinBox,QDoubleSpinBox)))]
+        # Spinbox internal line edits should not create duplicate focus stops.
+        if not focus or not candidates:
+            if candidates: candidates[0].setFocus()
+            return
+        center = focus.mapToGlobal(focus.rect().center())
+        dx,dy = {'left':(-1,0),'right':(1,0),'up':(0,-1),'down':(0,1)}[direction]
+        ranked = []
+        for w in candidates:
+            if w is focus: continue
+            point = w.mapToGlobal(w.rect().center()); x,y = point.x()-center.x(),point.y()-center.y()
+            forward, side = x*dx+y*dy, abs(x*dy-y*dx)
+            if forward > 3: ranked.append((forward+side*3,w))
+        if ranked: min(ranked,key=lambda item:item[0])[1].setFocus()
+
+    def keyPressEvent(self,event):
+        mapping = {Qt.Key_Left:'left',Qt.Key_Right:'right',Qt.Key_Up:'up',Qt.Key_Down:'down'}
+        if event.key() in mapping: self.navigate(mapping[event.key()]); event.accept()
+        elif event.key() == Qt.Key_Escape: self.stop(); event.accept()
+        else: super().keyPressEvent(event)
+
+    def render_beacons(self):
+        anchors = self.layout_data['beacons']; total = len(anchors)
+        count = sum(self.telemetry.beacon(a['id']) is not None for a in anchors)
+        self.visibility.setText(f'{count} / {total} visible' if self.mode == 'ble' else 'Scan off')
+        self.scan_button.setEnabled(self.mode != 'ble')
+        for index,(group,name,bar,value) in enumerate(self.beacon_rows):
+            n = self.beacon_page*6+index; group.setVisible(n < total)
+            if n >= total: continue
+            identity = anchors[n]['id']; name.setText(str(identity))
+            rssi = self.telemetry.beacon(identity) if self.mode == 'ble' else None
+            bar.setValue(round(max(0,min(100,(rssi+100)*100/70))) if rssi is not None else 0)
+            value.setText(f'{rssi:.0f} dBm' if rssi is not None else '—')
+        pages = math.ceil(total/6)
+        self.pager.setText(f'{self.beacon_page+1} / {pages}')
+        for w in (self.pager,self.previous_page,self.next_page): w.setVisible(pages > 1)
+        self.previous_page.setEnabled(self.beacon_page > 0); self.next_page.setEnabled(self.beacon_page+1 < pages)
+
+    def change_beacon_page(self,delta):
+        self.beacon_page = max(0,min(math.ceil(len(self.layout_data['beacons'])/6)-1,self.beacon_page+delta)); self.render_beacons()
+
+    def change_count(self,count):
+        self.layout_data = resize_beacons(self.layout_data,count); self.beacon_page = 0
+        self.save_layout(); self.fill_targets(); self.render_beacons()
+
+    def save_layout(self):
+        self.layout_data = validate_layout(self.layout_data); write_json(self.config_dir/'pool.json',self.layout_data)
+        self.tracker = PositionTracker(); self.position = None
+
+    def dialog(self,title):
+        d = QDialog(self); d.setWindowTitle(title); d.setMinimumWidth(560)
+        layout = QVBoxLayout(d); layout.setContentsMargins(28,24,28,24); layout.setSpacing(18)
+        layout.addLayout(row(label(title,'heading'),button('Close',d.reject)))
+        return d,layout
+
+    def pool_dialog(self):
+        d,box = self.dialog('Pool')
+        width = number(self.layout_data['width'],.1,1000,2); height = number(self.layout_data['height'],.1,1000,2)
+        box.addLayout(row(label('Width · m'),width)); box.addLayout(row(label('Length · m'),height))
+        error = label('','notice'); box.addWidget(error)
+        def save():
+            data = dict(self.layout_data,width=width.value(),height=height.value())
+            try: self.layout_data = validate_layout(data); self.save_layout(); d.accept()
+            except ValueError: error.setText('Move out-of-bounds beacons before resizing.')
+        box.addWidget(button('Save',save,'primary')); d.exec()
+
+    def beacon_dialog(self,identity):
+        anchor = next(a for a in self.layout_data['beacons'] if a['id'] == identity)
+        d,box = self.dialog(f'Beacon {identity}')
+        x = number(anchor['x'],0,self.layout_data['width'],2); y = number(anchor['y'],0,self.layout_data['height'],2)
+        box.addLayout(row(label('X · m'),x,label('Y · m'),y))
+        status = label('','notice')
+        def save(): anchor.update(x=x.value(),y=y.value()); self.save_layout(); status.setText('Saved')
+        box.addLayout(row(button('Save position',save),button('Calibrate',lambda:self.calibration_dialog(identity))))
+        ip = self.beacon_addresses.get(str(identity),{}).get('ip','')
+        box.addWidget(label(ip or 'Find beacons on Wi-Fi first','muted'))
+        controls = QHBoxLayout(); buttons = []; cancel = threading.Event()
+        d.finished.connect(lambda _:cancel.set())
+        for name,command in [('Blink','identify'),('Sleep','sleep'),('Wake','wake')]:
+            b = button(name,lambda c=command:self.beacon_action(identity,c,status,cancel,buttons))
+            b.setEnabled(bool(ip)); controls.addWidget(b); buttons.append(b)
+        box.addLayout(controls); box.addWidget(status); d.exec()
+
+    def find_beacons(self):
+        self.message('Finding beacons…')
+        def found(items,error):
+            if error: self.message(error); return
+            for item in items:
+                fields = dict(part.split('=',1) for part in item['status'].split() if '=' in part)
+                if fields.get('device') == 'beacon': self.beacon_addresses[fields['id']] = dict(ip=item['ip'],mac=fields.get('mac',''))
+            self.save(); self.message(f'{len(items)} beacons found')
+        self.task(lambda:discover(4211),found)
+
+    def beacon_action(self,identity,command,status,cancel,buttons):
+        address = self.beacon_addresses[str(identity)].copy(); status.setText('Waiting…')
+        for b in buttons: b.setEnabled(False)
+        def run():
+            deadline = time.monotonic()+45
+            while time.monotonic()<deadline and not self.closing.is_set() and not cancel.is_set():
+                try:
+                    response = exchange(address['ip'],4211,'status')
+                    fields = dict(part.split('=',1) for part in response.split() if '=' in part)
+                    if fields.get('id') != str(identity) or (address['mac'] and fields.get('mac') != address['mac']):
+                        raise ValueError('Beacon identity changed. Find beacons again.')
+                    reply = exchange(address['ip'],4211,command)
+                    if reply.startswith('err'): raise ValueError(reply[4:])
+                    return {'identify':'Blinking','sleep':'Sleeping','wake':'Awake'}[command]
+                except OSError: time.sleep(.2)
+            raise ValueError('Beacon did not reply')
+        def done(result,error):
+            if cancel.is_set(): return
+            status.setText(error or result)
+            for b in buttons: b.setEnabled(True)
+        self.task(run,done)
+
+    def calibration_dialog(self,identity):
+        if not self.connected or self.mode != 'ble': self.message('Select BLE and connect before calibrating'); return
+        self.link.command('ble','mode:ble'); self.calibrating = True
+        d,box = self.dialog(f'Calibrate beacon {identity}')
+        distance = number(.3,.15,100,2); box.addLayout(row(label('Distance · m'),distance))
+        values = label('0 samples'); box.addWidget(values); status = label('','notice'); box.addWidget(status)
+        points = []; capture = button('Capture',role='primary'); fit = button('Save calibration'); fit.setEnabled(False)
+        def take():
+            capture.setEnabled(False); fit.setEnabled(False); status.setText('Hold fish still…'); measured = distance.value()
+            endpoint = self.link.endpoint
+            def done(result,error):
+                if not d.isVisible(): return
+                capture.setEnabled(True)
+                if error: status.setText(error)
+                else:
+                    points.append(dict(result,distance=measured)); values.setText(f'{len(points)} samples'); status.setText(f"{result['rssi']:.1f} dBm")
+                fit.setEnabled(len(points)>=2)
+            self.task(lambda:capture_calibration(*endpoint,identity),done)
+        def save():
+            try:
+                result = fit_calibration(points)
+                anchor = next(a for a in self.layout_data['beacons'] if a['id']==identity)
+                anchor.update(rssi1m=result['rssi1m'],exponent=result['exponent']); self.save_layout(); d.accept()
+            except ValueError as exc: status.setText(str(exc)); status.setWordWrap(True)
+        capture.clicked.connect(take); fit.clicked.connect(save); box.addLayout(row(capture,fit))
+        d.exec(); self.calibrating = False
+
+    def find_fish(self):
+        self.message('Finding fish…')
+        def found(items,error):
+            if error or not items: self.message(error or 'No fish found'); return
+            d,box = self.dialog('Choose fish')
+            for item in items:
+                def choose(ip=item['ip']): self.ip.setText(ip); d.accept(); self.connect_robot()
+                box.addWidget(button(item['ip'],choose))
+            d.exec()
+        self.task(lambda:discover(self.port.value()),found)
+
+    def save_steering(self):
+        if not self.connected or self.updating: self.message('Connect the fish first'); return
+        self.stop()
+        self.link.command(f'steering {self.trim.value()} {int(self.reverse.isChecked())}',transition=False)
+        self.link.command('center',transition=False)
+        self.link.command('save',transition=False)
+
+    def sleep_fish(self):
+        if not self.connected or self.updating: return
+        self.intent.reset(); self.link.command(f'poll {self.poll.value()}')
+        self.link.command('save',transition=False); self.link.command('sleep',transition=False)
+
+    def wake_fish(self):
+        if not self.link.endpoint: self.message('Connect the fish first'); return
+        self.message('Waking…'); endpoint = self.link.endpoint
+        def wake():
+            deadline = time.monotonic()+max(30,self.poll.value()+15)
+            while time.monotonic()<deadline and not self.closing.is_set():
+                try: return exchange(*endpoint,'wake')
+                except OSError: time.sleep(.15)
+            raise ValueError('Wake timed out')
+        self.task(wake,lambda result,error:self.message(error or 'Awake'))
+
+    def input_dialog(self):
+        d,box = self.dialog('Controller')
+        if self.gamepad:
+            devices = QComboBox(); devices.addItem('Automatic','')
+            for _,name,guid,_ in self.gamepad.devices(): devices.addItem(name,guid)
+            devices.setCurrentIndex(max(0,devices.findData(self.gamepad.preferred)))
+            def select(_):
+                self.intent.reset(); self.prefs['controller_guid'] = devices.currentData()
+                self.gamepad.select(devices.currentData()); self.save()
+            devices.currentIndexChanged.connect(select); box.addWidget(devices)
+        name = label(self.gamepad.name if self.gamepad else getattr(self,'input_error','No controller'))
+        name.setWordWrap(True); box.addWidget(name)
+        box.addWidget(label('Left stick  ·  swim & steer\nA  ·  select / hold Swim\nB  ·  stop / back\nD-pad  ·  navigate\nLB  ·  page     RB  ·  mode'))
+        box.addWidget(label('Steam Input: Gamepad. Set trackpads to Mouse\nand trackpad clicks to Left Mouse Click.','muted'))
+        live = label('','notice'); box.addWidget(live)
+        timer = QTimer(d)
+        timer.timeout.connect(lambda: live.setText(f'Stick {self.pad.x:+.2f}, {self.pad.y:+.2f}   '+', '.join(sorted(self.previous))))
+        timer.start(100); d.exec()
+
+    def advanced_dialog(self):
+        d,box = self.dialog('Advanced')
+        command = QLineEdit(); command.setPlaceholderText('Firmware command'); command.setMaxLength(63)
+        box.addWidget(command)
+        box.addWidget(button('Send',lambda:self.link.command(command.text())))
+        info = label(' '.join(f'{k}={v}' for k,v in self.telemetry.fields.items()),'muted'); info.setWordWrap(True); box.addWidget(info)
+        d.exec()
+
+    def update_app(self):
+        if self.updating: return
+        self.updating = True; self.update_button.setEnabled(False); self.intent.reset(); self.swim_held = False
+        if self.link.endpoint:
+            self.message('Stopping fish…'); self.link.command('standby','update-stop')
+            QTimer.singleShot(2000,self.check_update_stop)
+        else: self.perform_update()
+
+    def check_update_stop(self):
+        if self.updating and self.notice.text() == 'Stopping fish…':
+            self.updating = False; self.update_button.setEnabled(True); self.message('Could not confirm stop. Reconnect before updating.')
+
+    def perform_update(self):
+        self.message('Updating…')
+        def done(result,error):
+            if error or not result['updated']:
+                self.updating = False; self.update_button.setEnabled(True); self.message(error or 'Up to date'); return
+            self.closing.set(); self.timer.stop(); self.save(); self.link.close()
+            # Launcher reinstalls pinned dependencies before restarting the native app.
+            QApplication.instance().exit(42)
+        self.task(update_controller,done)
+
+    def closeEvent(self,event):
+        self.closing.set(); self.timer.stop()
+        if not self.preview: self.save()
+        self.link.close(); self.pool.shutdown(wait=False,cancel_futures=True)
+        event.accept()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--windowed',action='store_true')
+    parser.add_argument('--preview',type=Path,help='Render three offline 1280×800 screenshots and exit')
+    args = parser.parse_args()
+    app = QApplication(sys.argv); app.setApplicationName('Flapper'); app.setStyle('Fusion')
+    if args.preview and sys.platform == 'win32':
+        QFontDatabase.addApplicationFont('C:/Windows/Fonts/segoeui.ttf')
+    window = Flapper(config_dir=args.preview/'config' if args.preview else None, preview=bool(args.preview))
+    if args.windowed or args.preview: window.show()
+    else: window.showFullScreen()
+    if args.preview:
+        window.timer.stop(); args.preview.mkdir(parents=True,exist_ok=True)
+        window.telemetry.update('state=beacon control=ble beacons=1:-48:0,2:-57:0,3:-62:0,4:-53:0,5:-69:0')
+        window.mode = 'manual'; window.show_mode(); window.connection.setText('Online')
+        def render():
+            for i,name in enumerate(('drive','beacons','settings')):
+                window.set_page(i,initial=True)
+                if i==1: window.mode='ble'; window.render_beacons()
+                app.processEvents(); window.grab().save(str(args.preview/f'{name}.png'))
+            window.close(); app.quit()
+        QTimer.singleShot(100,render)
+    return app.exec()
+
+
+if __name__ == '__main__':
+    sys.exit(main())

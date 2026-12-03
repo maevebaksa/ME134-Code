@@ -1,0 +1,154 @@
+"""Native controller state and ordered UDP transport (no UI dependencies)."""
+from collections import deque
+import json
+from pathlib import Path
+import threading
+import time
+
+from deck_server import exchange, parse_readings, validate_layout
+
+
+def write_json(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix('.tmp')
+    temporary.write_text(json.dumps(data, indent=2), encoding='utf-8')
+    temporary.replace(path)
+
+
+def resize_beacons(layout, count):
+    if not 1 <= count <= 16:
+        raise ValueError('Choose 1–16 beacons')
+    existing = {a['id']: a for a in layout['beacons']}
+    anchors = []
+    width, height = layout['width'], layout['height']
+    for identity in range(1, count+1):
+        # Example positions for newly added rows; existing measured coordinates are preserved.
+        x, y = (width, height) if identity == 4 else (width/2, 0) if identity == 5 else (0, 0)
+        anchors.append(existing.get(identity, dict(id=identity, x=x, y=y, rssi1m=-59, exponent=2)))
+    return validate_layout(dict(layout, beacons=anchors))
+
+
+class Telemetry:
+    def __init__(self):
+        self.fields = {}
+        self.readings = {}
+        self.received = 0
+
+    def update(self, reply, now=None):
+        self.received = time.monotonic() if now is None else now
+        self.fields = dict(part.split('=', 1) for part in reply.split() if '=' in part)
+        self.readings = parse_readings(reply)
+
+    def beacon(self, identity, now=None):
+        now = time.monotonic() if now is None else now
+        if self.fields.get('control') != 'ble':
+            return None
+        reading = self.readings.get(identity)
+        if not reading or reading[1] + (now-self.received)*1000 >= 1500:
+            return None
+        return reading[0]
+
+
+class DriveIntent:
+    """Re-arm only after all controls return to neutral. Left stick up = throttle."""
+    def __init__(self):
+        self.armed = False
+        self.was_driving = False
+
+    def reset(self):
+        self.armed = False
+        self.was_driving = False
+
+    def sample(self, x, y, swim, allowed, strength, frequency):
+        neutral = abs(x) < .16 and abs(y) < .16 and not swim
+        if not allowed:
+            self.armed = False
+        elif neutral:
+            self.armed = True
+        throttle = 1 if swim else max(0, (-y-.16)/.84)
+        moving = allowed and self.armed and throttle > 0
+        if moving:
+            bias = 0 if abs(x) < .16 else round(max(-1, min(1, x))*100)
+            self.was_driving = True
+            return f'drive {round(strength*min(1, throttle))} {frequency:.1f} {bias}'
+        if self.was_driving:
+            self.was_driving = False
+            return 'standby'
+        return None
+
+
+class RobotLink:
+    """One UDP worker. Latest-only drive; control transitions invalidate old motion."""
+    def __init__(self, callback, transport=exchange):
+        self.callback, self.transport = callback, transport
+        self.condition = threading.Condition()
+        self.endpoint = None
+        self.epoch = 0
+        self.queue = deque()
+        self.drive = None
+        self.closed = False
+        self.next_poll = 0
+        self.worker = threading.Thread(target=self._run, daemon=True)
+        self.worker.start()
+
+    def connect(self, ip, port=4210):
+        with self.condition:
+            self.epoch += 1
+            self.endpoint = ip, port
+            self.queue.clear(); self.drive = None
+            self.queue.append(('connect', 'status', self.epoch))
+            self.condition.notify()
+
+    def command(self, command, kind='command', transition=True):
+        with self.condition:
+            if transition:
+                self.epoch += 1
+                self.queue.clear(); self.drive = None
+            self.queue.append((kind, command, self.epoch))
+            self.condition.notify()
+
+    def movement(self, command):
+        if command == 'standby':
+            self.command(command, 'stop')
+            return
+        with self.condition:
+            self.drive = ('drive', command, self.epoch)
+            self.condition.notify()
+
+    def close(self):
+        with self.condition:
+            self.closed = True
+            self.queue.clear(); self.drive = None
+            self.condition.notify()
+        self.worker.join(timeout=1)
+        if self.endpoint:
+            try: self.transport(*self.endpoint, 'standby', timeout=.25)
+            except OSError: pass
+
+    def _run(self):
+        while True:
+            with self.condition:
+                if self.closed: return
+                if not self.endpoint:
+                    self.condition.wait(.1); continue
+                # Commands first, then polling (even during sustained motion), then latest drive.
+                if self.queue: task = self.queue.popleft()
+                elif time.monotonic() >= self.next_poll: task = ('status', 'status', self.epoch)
+                elif self.drive: task, self.drive = self.drive, None
+                else:
+                    self.condition.wait(.03); continue
+                kind, command, epoch = task
+                endpoint = self.endpoint
+                if kind in ('status', 'connect'): self.next_poll = time.monotonic()+.7
+            try:
+                reply = self.transport(*endpoint, command, timeout=.25)
+                if reply.startswith('err'): raise ValueError(reply[4:])
+                if kind in ('status', 'connect') and not reply.startswith('state='):
+                    raise ValueError('This address is not a fish')
+                error = ''
+            except (OSError, ValueError) as exc:
+                reply, error = '', str(exc) or 'No reply'
+            with self.condition:
+                current = epoch == self.epoch and not self.closed
+            if current: self.callback(kind, reply, error)

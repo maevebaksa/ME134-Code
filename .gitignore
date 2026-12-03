@@ -9,3 +9,5 @@ android/local.properties
 android/.gradle/
 android/**/build/
 beacon-inventory.local.json
+.venv-deck/
+native-previews/

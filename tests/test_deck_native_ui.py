@@ -1,0 +1,85 @@
+import os
+os.environ['QT_QPA_PLATFORM']='offscreen'
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tools'))
+from PySide6.QtCore import Qt, QPoint
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
+from deck_native import Flapper
+
+
+class FakeLink:
+    def __init__(self): self.calls=[]; self.endpoint=('127.0.0.1',4210)
+    def command(self,cmd,*args,**kwargs): self.calls.append(cmd)
+    def movement(self,cmd): self.calls.append(cmd)
+    def close(self): pass
+
+
+class FakePad:
+    name='Steam Virtual Gamepad'
+    state=(0.,0.,set(),True)
+    def sample(self): return self.state
+
+
+class NativeUITests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls): cls.app=QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.w=Flapper(Path(self.temp.name),preview=True)
+        self.w.timer.stop(); self.w.link.close(); self.w.link=FakeLink()
+        self.w.gamepad=FakePad(); self.w.show(); self.app.processEvents()
+        self.w.active=True
+        self.w.on_robot('connect','state=standby control=manual beacons= trim=0 reverse=0','')
+
+    def tearDown(self): self.w.close(); self.temp.cleanup()
+
+    def test_mouse_stick_gamepad_dpad_and_stop(self):
+        w=self.w; w.swim.setFocus(); self.app.processEvents(); w.tick()
+        w.gamepad.state=(.6,-1,set(),True); w.tick()
+        self.assertIn('drive 45 2.5 60',w.link.calls)
+        w.gamepad.state=(0.,0.,set(),False); w.tick()
+        self.assertEqual(w.link.calls[-1],'standby')
+        w.last_move=0; w.gamepad.state=(0.,0.,set(),True); w.tick()
+        w.gamepad.state=(0.,0.,{'a'},True); w.tick()
+        self.assertEqual(w.link.calls[-1],'drive 45 2.5 0')
+        w.gamepad.state=(0.,0.,{'b'},True); w.tick()
+        self.assertEqual(w.link.calls[-1],'standby')
+        w.gamepad.state=(0.,0.,set(),True); w.tick()
+        QTest.mousePress(w.swim,Qt.LeftButton); w.last_move=0; w.tick()
+        self.assertEqual(w.link.calls[-1],'drive 45 2.5 0')
+        QTest.mouseRelease(w.swim,Qt.LeftButton); w.tick()
+        self.assertEqual(w.link.calls[-1],'standby')
+        w.nav[0].setFocus(); w.navigate('right')
+        self.assertIs(self.app.focusWidget(),w.nav[1])
+        w.gamepad.state=(0.,0.,{'a'},True); w.tick()
+        self.assertEqual(w.page,1)
+        w.set_page(2); w.trim.setFocus(); w.navigate('right')
+        self.assertEqual(w.trim.value(),1)
+        QTest.mouseClick(w.nav[0],Qt.LeftButton); self.assertEqual(w.page,0)
+
+    def test_beacons_pagination_no_scroll_and_stale(self):
+        w=self.w; w.count.setValue(16); w.set_page(1); self.app.processEvents()
+        self.assertEqual(w.size().width(),1280); self.assertEqual(w.size().height(),800)
+        w.on_robot('status','state=beacon control=ble beacons=1:-48:0,2:-57:0,3:-62:0,4:-53:0,5:-69:0','')
+        w.render_beacons(); self.assertEqual(w.visibility.text(),'5 / 16 visible')
+        self.assertEqual(w.beacon_rows[0][3].text(),'-48 dBm')
+        w.change_beacon_page(1); self.assertEqual(w.beacon_rows[0][1].text(),'7')
+        w.change_beacon_page(1); self.assertEqual(w.beacon_rows[0][1].text(),'13')
+        w.telemetry.received-=4; w.render_beacons(); self.assertEqual(w.visibility.text(),'0 / 16 visible')
+        w.count.setValue(5); self.assertEqual(len(w.layout_data['beacons']),5)
+        self.assertTrue((Path(self.temp.name)/'pool.json').exists())
+
+    def test_focus_loss_stops_and_no_drive_in_settings(self):
+        w=self.w; w.tick(); w.gamepad.state=(0.,-1,set(),True); w.tick()
+        w.app_state(Qt.ApplicationInactive)
+        self.assertEqual(w.link.calls[-1],'standby')
+        w.active=True; w.set_page(2); before=len(w.link.calls); w.tick()
+        self.assertEqual(len(w.link.calls),before)
+
+
+if __name__=='__main__': unittest.main()

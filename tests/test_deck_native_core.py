@@ -1,0 +1,59 @@
+import sys
+import threading
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tools'))
+from deck_native_core import DriveIntent, RobotLink, Telemetry, resize_beacons
+from deck_server import DEFAULT_LAYOUT
+
+
+class NativeCoreTests(unittest.TestCase):
+    def test_arm_release_disconnect_and_page_change(self):
+        d = DriveIntent()
+        self.assertIsNone(d.sample(0,-1,False,True,50,2.5))
+        self.assertIsNone(d.sample(0,0,False,True,50,2.5))
+        self.assertEqual(d.sample(.5,-1,False,True,50,2.5),'drive 50 2.5 50')
+        self.assertEqual(d.sample(0,0,False,True,50,2.5),'standby')
+        self.assertEqual(d.sample(-1,0,True,True,45,3),'drive 45 3.0 -100')
+        self.assertEqual(d.sample(-1,0,True,False,45,3),'standby')
+        self.assertIsNone(d.sample(-1,0,True,True,45,3))
+        d.sample(0,0,False,True,45,3)
+        self.assertEqual(d.sample(0,-1,False,True,45,3),'drive 45 3.0 0')
+        d.reset()
+        self.assertIsNone(d.sample(0,-1,False,True,45,3))
+
+    def test_beacon_count_and_staleness(self):
+        layout = resize_beacons(DEFAULT_LAYOUT,5)
+        self.assertEqual([a['id'] for a in layout['beacons']],list(range(1,6)))
+        self.assertEqual(layout['beacons'][1],DEFAULT_LAYOUT['beacons'][1])
+        self.assertEqual(len(resize_beacons(layout,16)['beacons']),16)
+        with self.assertRaises(ValueError): resize_beacons(layout,17)
+        t = Telemetry(); t.update('state=beacon control=ble beacons=1:-48:0,2:-60:800',10)
+        self.assertEqual(t.beacon(1,10.5),-48)
+        self.assertIsNone(t.beacon(2,10.8))
+        self.assertIsNone(t.beacon(1,12))
+        t.update('state=tag control=tag beacons=1:-48:0',12)
+        self.assertIsNone(t.beacon(1,12))
+
+    def test_stop_discards_queued_motion(self):
+        entered,release,stopped = threading.Event(),threading.Event(),threading.Event()
+        calls=[]
+        def transport(ip,port,command,timeout):
+            calls.append(command)
+            if command=='drive 40 2.5 0': entered.set(); release.wait(2)
+            if command=='standby': stopped.set()
+            return 'state=standby control=manual' if command=='status' else 'ok'
+        link=RobotLink(lambda *_:None,transport)
+        try:
+            link.connect('127.0.0.1')
+            link.movement('drive 40 2.5 0'); self.assertTrue(entered.wait(2))
+            link.movement('drive 70 2.5 80'); link.command('standby','stop')
+            release.set(); self.assertTrue(stopped.wait(2))
+            self.assertNotIn('drive 70 2.5 80',calls)
+            self.assertLess(calls.index('drive 40 2.5 0'),calls.index('standby'))
+        finally: release.set(); link.close()
+
+
+if __name__=='__main__': unittest.main()
