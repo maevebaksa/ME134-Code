@@ -111,6 +111,53 @@ USB also accepts `identify`, `sleep`, and `wake` while the CPU is awake.
 
 ## Run on Steam Deck
 
+### Gaming Mode installation
+
+Switch to Desktop Mode and install **Google Chrome** from Discover. Open Konsole:
+
+```sh
+mkdir -p ~/Games
+cd ~/Games
+git clone https://github.com/maevebaksa/ME134-Code.git
+cd ME134-Code
+bash tools/install_deck.sh
+```
+
+This is a private repository: authenticate Git with your GitHub account when
+prompted (an HTTPS password prompt requires a personal access token, not your
+account password). Do not put tokens in the clone URL. An existing checkout can
+run `git pull --ff-only origin main` and then the installer.
+
+In desktop Steam, choose **Games → Add a Non-Steam Game**, select **Flapper**,
+and click **Add Selected Programs**. If absent, browse to
+`/home/deck/.local/share/applications/flapper.desktop`.
+Return to **Gaming Mode → Library → Non-Steam → Flapper**.
+Use Steam Input's **Gamepad with Joystick Trackpad** template; set the right
+trackpad to **As Mouse** and its click to **Left Mouse Click** for navigating tabs.
+The touchscreen also works; Steam+X opens the keyboard.
+
+The launcher starts the bridge and a dedicated fullscreen Chrome window, then
+stops the bridge when Chrome exits. Logs: `~/.local/state/flapper/controller.log`.
+Do not run a second bridge manually while using the launcher.
+
+Join the robot router's 5 GHz network. Its 2.4 GHz and 5 GHz clients must be able
+to communicate. In System, enter fish IP **192.168.8.172**, port **4210**, and
+Connect (or Find robots if DHCP has changed the IP). Configure all five beacon
+IDs and measured coordinates in Pool.
+
+### In-app updates
+
+**System → Update controller** fetches `origin/main` and restarts the controller.
+If a fish is selected, it first requires an acknowledged stop. The Deck needs
+internet access and working GitHub authentication without an interactive prompt.
+If authentication expires, resolve it with `git fetch origin main` in Konsole.
+Local code changes or local commits block the update instead of being discarded.
+Pool settings remain in `~/.config/flapper/pool.json`; the dedicated browser
+profile retains robot IP and beacon discovery. Reconnect after updating.
+This updates Deck software only, not firmware on the fish or beacons.
+
+### Manual Desktop Mode launch
+
 In Desktop Mode, copy/clone the repository and run:
 
 ```sh

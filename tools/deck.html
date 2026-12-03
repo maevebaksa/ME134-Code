@@ -28,6 +28,7 @@
 <div class="panel" id="panelTune" role="tabpanel" aria-labelledby="navTune" hidden><div class="panel-title"><div><p class="eyebrow">Find the balance</p><h2>Swim tuning</h2></div><span class="chip">Saved on the fish</span></div><div class="two-col"><section class="card"><h2>Straight-swimming trim</h2><p class="hint">Check left and right first. Then center steering and adjust trim by 2–5 points between short swims.</p><label>Neutral correction <output id="trimValue" class="trim-value">0</output><input id="trim" type="range" min="-50" max="50" step="1" value="0"></label><label><input id="flip" type="checkbox">Reverse left / right</label><div class="row spaced"><button id="saveSteering" class="primary">Apply & save steering</button><button id="resetTrim">Zero trim</button></div><p id="steeringStatus" role="status">Applying stops swimming and centers steering. Trim and reversal apply in every mode.</p></section><section class="card"><h2>Tail stroke</h2><label>Steering method<select id="mode" class="full"><option value="time">Stroke time bias</option><option value="amp">Stroke strength bias</option></select></label><p class="hint">Time bias changes how long each stroke lasts. Strength bias changes the relative power of the strokes.</p><button data-cmd="save" class="tonal">Save tuning on fish</button><div class="note spaced">Retest neutral trim after changing tail hardware, frequency, strength or steering method.</div><p class="hint">Use the Drive tab for short, low-strength test swims.</p></section></div></div>
 <div class="panel" id="panelSystem" role="tabpanel" aria-labelledby="navSystem" hidden><div class="panel-title"><div><p class="eyebrow">Connection & diagnostics</p><h2>System</h2></div></div>
 <section class="card"><h2>Connect your fish</h2><div class="connection-form"><label>Robot IP<input id="ip" placeholder="192.168.0.110" inputmode="decimal"></label><label>UDP port<input id="port" type="number" min="1024" max="65535" value="4210"></label><button id="connect" class="primary">Connect</button><button id="find">Find robots</button><select id="robots" aria-label="Discovered robots"><option>Select a discovered robot</option></select></div><p class="hint">Keep the fish and Deck on the same Wi-Fi network. Use Steam Input’s Gamepad layout; Steam + X opens the keyboard.</p></section>
+<section class="card spaced"><h2>Controller updates</h2><p class="hint">Get the latest controller from GitHub main. Pool settings stay saved. Connect to the internet first; this does not flash the boards.</p><button id="updateController" class="tonal">Update controller</button><p id="updateStatus" class="hint" role="status" aria-live="polite"></p></section>
 <div class="two-col spaced"><section class="card"><h2>Robot telemetry</h2><div id="status">Connect to read status.</div><details><summary>Network & power settings</summary><div class="row"><button data-cmd="portal">Wi-Fi setup</button><button data-cmd="reboot">Reboot</button></div><label>Sleep poll interval · seconds<input id="poll" type="number" min="1" max="3600" value="10"></label><button id="setpoll">Apply interval</button><p class="hint">Longer intervals save power but increase wake-up time.</p></details></section><section class="card"><h2>Activity</h2><div id="log" aria-label="Command log"></div><details><summary>Advanced commands</summary><form id="commandForm" class="row"><input id="command" maxlength="63" placeholder="tagmap 1 2 3 4" aria-label="Firmware command"><button>Send</button></form><p class="hint">boot udp|yellow|tag · ps 0|1|2 · mode time|amp · fmax/fmin Hz · min/slowarea/stoparea % · tagsize cm · calibtag cm · intrinsics fx fy cx cy · tagmap flap right left stop · tagturn bias · taghold ms · tagdecimate N · tagflip 0|1 · steering trim reverse · status · selftest · save</p></details></section></div></div>
 <p class="footer-hint">Flapper / Steam Deck · Local control, poolside.</p></main>
 <script>
@@ -65,6 +66,23 @@ for(const [index,name] of panelNames.entries()){
  };
 }
 $('openConnection').onclick=()=>setPanel('System');
+$('updateController').onclick=async()=>{
+ const button=$('updateController'),status=$('updateStatus');button.disabled=true;
+ try{
+  if(endpoint){const stopped=await stop();if(!stopped)throw Error('Could not confirm fish stopped. Reconnect and stop it before updating.');}
+  connected=false;status.textContent='Downloading updates from GitHub…';
+  const result=await api('update',{});
+  if(!result.updated){status.textContent='Already up to date · '+result.revision;return;}
+  status.textContent='Updated to '+result.revision+'. Restarting controller…';
+  await new Promise(r=>setTimeout(r,3000));
+  for(let i=0;i<30;i++){
+   try{const r=await fetch('/api/layout');if(r.ok){location.reload();return;}}catch(e){}
+   await new Promise(r=>setTimeout(r,1000));
+  }
+  status.textContent='Update installed. Close and reopen Flapper to finish restarting.';
+ }catch(e){status.textContent=e.message;}finally{button.disabled=false;}
+};
+
 function readSteering(reply){
  if(steeringDirty)return;
  const trim=reply.match(/(?:^|\s)trim=(-?\d+)/),reverse=reply.match(/(?:^|\s)reverse=([01])/);

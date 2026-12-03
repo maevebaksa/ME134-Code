@@ -29,6 +29,7 @@ const context = vm.createContext({
     if(!options)return {json:async()=>({width:2,height:1,beacons:[{id:1,x:0,y:0,rssi1m:-59,exponent:2}]})};
     const body=JSON.parse(options.body);
     requests.push({path,...body});
+    if(path==='/api/update')return {ok:true,json:async()=>({updated:false,revision:'12345678'})};
     if(body.ip==='192.0.2.20'&&body.command==='status'){
       if(beaconTimeouts>0){--beaconTimeouts;return {ok:false,json:async()=>({error:'No reply'})}}
       return {ok:true,json:async()=>({reply:'device=beacon id='+(wrongBeacon?'9':'3')+' mode=awake poll=10'})};
@@ -117,6 +118,11 @@ const settle=()=>new Promise(resolve=>setImmediate(resolve));
   wrongBeacon=true;await beaconRow.children[5].onclick();assert.equal(requests.at(-1).command,'status');
   assert.match(beaconRow.children[3].textContent,/identity changed/);
   console.log('Gamepad drive/release, mode transition, camera focus, disconnect and sleep/wake checks passed');
+  await elements.updateController.onclick();
+  assert.equal(requests.at(-1).path,'/api/update');
+  assert.equal(requests.at(-2).command,'standby');
+  assert.match(elements.updateStatus.textContent,/Already up to date/);
+  assert.equal(elements.updateController.disabled,false);
   console.log('Calibration capture, motion inhibition, cancellation and saved fit checks passed');
   console.log('Saved trim/reversal, status sync and no double inversion checks passed');
   console.log('Tab visibility, keyboard navigation and manual-drive stop/inhibition checks passed');

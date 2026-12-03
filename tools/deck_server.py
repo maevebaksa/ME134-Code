@@ -5,6 +5,9 @@ import ipaddress
 import json
 import math
 import statistics
+import os
+import subprocess
+import sys
 from collections import deque
 from pathlib import Path
 import socket
@@ -236,6 +239,8 @@ class Bridge(ThreadingHTTPServer):
         self.lock = threading.Lock()
         self.trackers = {}
         self.capture_lock = threading.Lock()
+        self.update_lock = threading.Lock()
+        self.restart_requested = False
         self.layout = validate_layout(DEFAULT_LAYOUT)
         if config_path.exists():
             self.layout = validate_layout(json.loads(config_path.read_text()))
@@ -301,6 +306,18 @@ class Handler(BaseHTTPRequestHandler):
                 result = fit_calibration(data["points"])
             elif self.path == "/api/discover":
                 result = discover(int(finite(data.get("port", 4210), 1024, 65535)))
+            elif self.path == "/api/update":
+                if not self.server.update_lock.acquire(blocking=False):
+                    raise ValueError("An update is already running")
+                try:
+                    result = update_controller()
+                    self.respond(200, result)
+                    if result["updated"]:
+                        self.server.restart_requested = True
+                        threading.Thread(target=self.server.shutdown, daemon=True).start()
+                    return
+                finally:
+                    self.server.update_lock.release()
             elif self.path == "/api/layout":
                 layout = validate_layout(data)
                 with self.server.lock:
@@ -318,6 +335,30 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(400, {"error": str(exc) or "Robot did not reply"})
 
 
+def update_controller(repo=None):
+    repo = repo or Path(__file__).resolve().parents[1]
+    def git(*args):
+        try:
+            return subprocess.run(["git", "-C", str(repo), *args], check=True,
+                                  capture_output=True, text=True, timeout=90,
+                                  env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}).stdout.strip()
+        except subprocess.TimeoutExpired:
+            raise ValueError("Update timed out. Check the Deck's internet connection.") from None
+        except subprocess.CalledProcessError:
+            raise ValueError("Git update failed. Check GitHub sign-in and network access in Desktop Mode; local changes were not discarded.") from None
+    if git("status", "--porcelain", "--untracked-files=no"):
+        raise ValueError("Local code changes found. Commit or save them before updating.")
+    before = git("rev-parse", "HEAD")
+    git("fetch", "origin", "main")
+    target = git("rev-parse", "FETCH_HEAD")
+    if before == target:
+        return {"updated": False, "revision": before[:8]}
+    # Refuse local commits or diverged histories rather than replacing user work.
+    git("merge-base", "--is-ancestor", "HEAD", target)
+    git("merge", "--ff-only", target)
+    return {"updated": True, "revision": target[:8]}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8080)
@@ -331,6 +372,8 @@ def main():
         pass
     finally:
         server.server_close()
+    if server.restart_requested:
+        os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
 
 
 if __name__ == "__main__":
