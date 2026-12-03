@@ -436,9 +436,9 @@ This display hold does not change the fresh-beacon count, position estimation,
 or motor safety.
 
 Each board needs one USB flash of this version before Wi-Fi updates are available.
-After that, use **Settings → Update fish firmware** or **Beacons → select a beacon →
-Update firmware**. Wake sleeping beacons first. Keep the Deck app open until the
-update finishes. The Deck installs PlatformIO if needed and builds from its local
+After that, use **Settings → Update fish firmware** or **Settings → Update beacons**.
+Wake sleeping beacons first. Keep the Deck app open until the update finishes.
+The Deck prefers verified prebuilt firmware. If unavailable, it installs PlatformIO if needed and builds from its local
 checkout, so use **Update app** first to fetch new code. The first build needs
 internet access and can take several minutes. Build logs are stored at
 `~/.local/state/flapper/firmware.log`.
