@@ -10,6 +10,21 @@ from deck_server import DEFAULT_LAYOUT
 
 
 class NativeCoreTests(unittest.TestCase):
+    def test_display_retains_missing_readings_without_feeding_navigation(self):
+        t=Telemetry(); t.update('control=ble boot_id=a beacons=1:-48:0',10)
+        t.update('control=ble boot_id=a beacons=',10.7)
+        self.assertIsNone(t.beacon(1,10.7))
+        self.assertEqual(t.beacon_display(1,10.7),(-48,False))
+        self.assertEqual(t.beacon_display(1,12),(-48,True))
+        self.assertIsNone(t.beacon_display(1,20))
+        t.update('control=ble boot_id=a beacons=1:-52:100',20)
+        self.assertEqual(t.beacon_display(1,20),(-52,False))
+        t.update('control=ble boot_id=b beacons=',20.1)
+        self.assertIsNone(t.beacon_display(1,20.1))
+        t.update('control=ble boot_id=b beacons=1:-52:0',21)
+        t.update('control=tag boot_id=b',21.1)
+        self.assertIsNone(t.beacon_display(1,21.1))
+
     def test_motion_uses_motor_report_not_saved_bias_or_old_tag_action(self):
         t = Telemetry()
         t.update('state=tag control=tag motion=left bias=0 action=right',10)

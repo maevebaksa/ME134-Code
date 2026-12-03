@@ -63,12 +63,29 @@ class Telemetry:
     def __init__(self):
         self.fields = {}
         self.readings = {}
+        self.display_readings = {}
         self.received = 0
 
     def update(self, reply, now=None):
         self.received = time.monotonic() if now is None else now
+        previous_boot=self.fields.get('boot_id')
         self.fields = dict(part.split('=', 1) for part in reply.split() if '=' in part)
         self.readings = parse_readings(reply)
+        if self.fields.get('control')!='ble' or (previous_boot and self.fields.get('boot_id')!=previous_boot):
+            self.display_readings.clear()
+        if self.fields.get('control')=='ble':
+            for identity,(rssi,age) in self.readings.items():
+                self.display_readings[identity]=(rssi,self.received-age/1000)
+        self.display_readings={i:r for i,r in self.display_readings.items() if self.received-r[1]<10}
+
+    def beacon_display(self,identity,now=None):
+        """Display-only hold; never supplied to positioning or motion control."""
+        now=time.monotonic() if now is None else now
+        reading=self.display_readings.get(identity)
+        if self.fields.get('control')!='ble' or not reading: return None
+        rssi,seen=reading; age=max(0,now-seen)
+        if age>=10: return None
+        return rssi,age>=1.5
 
     def beacon(self, identity, now=None):
         now = time.monotonic() if now is None else now

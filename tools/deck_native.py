@@ -530,7 +530,7 @@ class Flapper(QWidget):
         if self.link.endpoint and self.link.endpoint != (ip, self.port.value()) and self.connected:
             self.message('Stop the current fish before changing its address')
             self.stop(); self.connected = False; return
-        self.save(); self.connected = False; self.intent.reset(); self.link.connect(ip, self.port.value())
+        self.save(); self.connected = False; self.intent.reset(); self.telemetry.display_readings.clear(); self.link.connect(ip, self.port.value())
         self.message('Connecting…')
 
     def on_robot(self, kind, reply, error):
@@ -705,9 +705,11 @@ class Flapper(QWidget):
             n = self.beacon_page*6+index; group.setVisible(n < total)
             if n >= total: continue
             identity = anchors[n]['id']; name.setText(str(identity))
-            rssi = self.telemetry.beacon(identity) if self.mode == 'ble' else None
+            displayed = self.telemetry.beacon_display(identity) if self.mode == 'ble' else None
+            rssi,stale = displayed if displayed else (None,False)
             bar.setValue(round(max(0,min(100,(rssi+100)*100/70))) if rssi is not None else 0)
-            value.setText(f'{rssi:.0f} dBm' if rssi is not None else '—')
+            bar.setEnabled(not stale)
+            value.setText((f'{rssi:.0f} dBm'+(' · stale' if stale else '')) if rssi is not None else '—')
         pages = math.ceil(total/6)
         self.pager.setText(f'{self.beacon_page+1} / {pages}')
         for w in (self.pager,self.previous_page,self.next_page): w.setVisible(pages > 1)
