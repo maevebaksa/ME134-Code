@@ -25,7 +25,8 @@ from deck_firmware import install_firmware
 from deck_updates import check_updates
 from fish_logs import collect as collect_fish_logs
 from deck_server import (DEFAULT_LAYOUT, PositionTracker, capture_calibration, discover,
-                         exchange, fit_calibration, robot_address, update_controller, validate_layout)
+                         exchange, fit_calibration, robot_address, update_controller, validate_layout,
+                         calibration_positions, capture_calibrations, fit_pool_calibration)
 
 STYLE = '''
 * {font-family: "Segoe UI", "Noto Sans", sans-serif; font-size: 18px; color: #e0e3e8;}
@@ -267,6 +268,7 @@ class Pad(QWidget):
 class PoolMap(QWidget):
     def __init__(self, app):
         super().__init__(); self.app = app; self.setMinimumHeight(180)
+        self.calibration_points = []; self.selected_point = 0
 
     def paintEvent(self, _):
         p = QPainter(self); p.setRenderHint(QPainter.Antialiasing)
@@ -285,9 +287,14 @@ class PoolMap(QWidget):
             p.setPen(QColor('#001d32' if live else '#ffffff'))
             p.drawText(QRectF(x-15, y-15, 30, 30), Qt.AlignCenter, str(anchor['id']))
         estimate = self.app.position
-        if estimate and estimate.get('valid'):
+        if estimate and estimate.get('valid') and not self.calibration_points:
             p.setPen(Qt.NoPen); p.setBrush(QColor('#59dbc4'))
             p.drawEllipse(QPointF(ox+estimate['x']*scale, oy+estimate['y']*scale), 9, 9)
+        for i,point in enumerate(self.calibration_points):
+            x,y = ox+point['x']*scale, oy+point['y']*scale
+            p.setPen(QPen(QColor('#59dbc4' if i==self.selected_point else '#e0e3e8'),2))
+            p.setBrush(QColor('#102b3e')); p.drawEllipse(QPointF(x,y),12,12)
+            p.drawText(QRectF(x-12,y-12,24,24),Qt.AlignCenter,str(i+1))
 
 
 class Gamepad:
@@ -514,7 +521,8 @@ class Flapper(QWidget):
         self.previous_page = button('‹', lambda: self.change_beacon_page(-1)); self.next_page = button('›', lambda: self.change_beacon_page(1))
         self.pager = label('1 / 1', 'muted'); box.addLayout(row(self.previous_page, self.pager, self.next_page))
         body.addWidget(signals, 1)
-        map_card, box = card(); box.addLayout(row(label('Pool', 'heading'), button('Edit', self.pool_dialog)))
+        map_card, box = card(); box.addLayout(row(label('Pool', 'heading'), button('Edit', self.pool_dialog),
+                                               button('Calibrate pool',self.pool_calibration_dialog)))
         self.pool_map = PoolMap(self); box.addWidget(self.pool_map, 1)
         self.position_label = label('RSSI position —', 'muted'); self.position_label.setWordWrap(True); box.addWidget(self.position_label)
         self.count = number(len(self.layout_data['beacons']), 1, 16); self.count.valueChanged.connect(self.change_count)
@@ -818,9 +826,12 @@ class Flapper(QWidget):
         d,box = self.dialog('Pool')
         width = number(self.layout_data['width'],.1,1000,2); height = number(self.layout_data['height'],.1,1000,2)
         box.addLayout(row(label('Width · m'),width)); box.addLayout(row(label('Length · m'),height))
+        fish_z = number(self.layout_data.get('fish_z',0),0,1000,2); fish_z.setObjectName('fishHeight')
+        box.addLayout(row(label('Fish antenna height · m'),fish_z))
+        box.addWidget(label('Measure all heights from the same zero level.','muted'))
         error = label('','notice'); box.addWidget(error)
         def save():
-            data = dict(self.layout_data,width=width.value(),height=height.value())
+            data = dict(self.layout_data,width=width.value(),height=height.value(),fish_z=fish_z.value())
             try: self.layout_data = validate_layout(data); self.save_layout(); d.accept()
             except ValueError: error.setText('Move out-of-bounds beacons before resizing.')
         box.addWidget(button('Save',save,'primary')); d.open()
@@ -830,8 +841,17 @@ class Flapper(QWidget):
         d,box = self.dialog(f'Beacon {identity}')
         x = number(anchor['x'],0,self.layout_data['width'],2); y = number(anchor['y'],0,self.layout_data['height'],2)
         box.addLayout(row(label('X · m'),x,label('Y · m'),y))
+        z = number(anchor.get('z',0),0,1000,2); z.setObjectName('beaconHeight')
+        box.addLayout(row(label('Z · antenna height · m'),z))
+        relative = label('','muted'); box.addWidget(relative)
+        def relative_height():
+            offset=z.value()-self.layout_data.get('fish_z',0)
+            relative.setText(f'{abs(offset):.2f} m '+('above' if offset>=0 else 'below')+' fish plane')
+        z.valueChanged.connect(relative_height); relative_height()
         status = label('','notice')
-        def save(): anchor.update(x=x.value(),y=y.value()); self.save_layout(); status.setText('Saved')
+        def save():
+            current = next(a for a in self.layout_data['beacons'] if a['id'] == identity)
+            current.update(x=x.value(),y=y.value(),z=z.value()); self.save_layout(); status.setText('Saved')
         box.addLayout(row(button('Save position',save),button('Calibrate',lambda:self.calibration_dialog(identity))))
         ip = self.beacon_addresses.get(str(identity),{}).get('ip','')
         box.addWidget(label(ip or 'Find beacons on Wi-Fi first','muted'))
@@ -1000,6 +1020,62 @@ class Flapper(QWidget):
             status.setText(error or result)
             for b in buttons: b.setEnabled(True)
         self.task(run,done)
+
+    def pool_calibration_dialog(self):
+        if not self.connected or self.mode != 'ble': self.message('Select BLE and connect before calibrating'); return
+        layout=validate_layout(self.layout_data); points=calibration_positions(layout); captures={}
+        self.link.command('ble','mode:ble'); self.calibrating=True
+        d,box=self.dialog('Calibrate pool'); cancel=threading.Event()
+        choice=InlineChoice(self)
+        for i,p in enumerate(points): choice.addItem(f"Point {i+1} · X {p['x']:.2f} · Y {p['y']:.2f} m",i)
+        box.addWidget(choice)
+        preview=PoolMap(self); preview.calibration_points=points; preview.setFixedHeight(180); box.addWidget(preview)
+        box.addWidget(label('X →   Y ↓   ·   Origin: upper-left corner','muted'))
+        box.addWidget(label(f"Hold fish antenna at height {layout['fish_z']:.2f} m.",'muted'))
+        status=label('Place fish at point 1.','notice'); status.setWordWrap(True); box.addWidget(status)
+        ready=label('0 / 5 points captured','muted'); ready.setWordWrap(True); box.addWidget(ready)
+        capture=button('Capture all',role='primary'); save_button=button('Save calibration'); save_button.setEnabled(False)
+        def selected():
+            preview.selected_point=choice.currentData(); preview.update()
+        choice.currentIndexChanged.connect(selected)
+        def refresh():
+            fits,errors=fit_pool_calibration(layout,captures.values())
+            ready.setText(f'{len(captures)} / 5 points · {len(fits)} / {len(layout["beacons"])} beacons ready'
+                          + (' · Need more: '+', '.join(map(str,errors)) if errors else ''))
+            save_button.setEnabled(bool(fits)); save_button.setText(f'Save {len(fits)} beacons' if fits else 'Save calibration')
+            return fits
+        def take():
+            index=choice.currentData(); endpoint=self.link.endpoint
+            capture.setEnabled(False); choice.setEnabled(False); save_button.setEnabled(False)
+            status.setText('Hold fish still…')
+            def run():
+                if cancel.is_set(): raise ValueError('Capture cancelled')
+                if not exchange(*endpoint,'ble',timeout=2).startswith('ok'): raise ValueError('Fish did not confirm scan-only mode')
+                return capture_calibrations(*endpoint,[a['id'] for a in layout['beacons']],cancel)
+            def done(result,error):
+                if d.closed: return
+                capture.setEnabled(True); choice.setEnabled(True)
+                if error: status.setText(error)
+                else:
+                    readings,errors=result
+                    if readings:
+                        # Retaking a point replaces its samples; it isn't another distance.
+                        captures[index]=dict(points[index],readings=readings)
+                    status.setText(f'Point {index+1}: {len(readings)} beacons captured'
+                                   + (' · Retry: '+', '.join(map(str,errors)) if errors else ''))
+                    if readings and not errors and index<4: choice.setCurrentIndex(index+1)
+                refresh()
+            self.task(run,done)
+        def save():
+            fits=refresh()
+            if not fits: return
+            for anchor in self.layout_data['beacons']:
+                if anchor['id'] in fits:
+                    fit=fits[anchor['id']]; anchor.update(rssi1m=fit['rssi1m'],exponent=fit['exponent'])
+            self.save_layout(); self.message(f'Calibrated {len(fits)} beacons'); d.accept()
+        capture.clicked.connect(take); save_button.clicked.connect(save); box.addLayout(row(capture,save_button))
+        def closed(_): cancel.set(); self.calibrating=False
+        d.finished.connect(closed); d.open()
 
     def calibration_dialog(self,identity):
         if not self.connected or self.mode != 'ble': self.message('Select BLE and connect before calibrating'); return

@@ -3,12 +3,16 @@ os.environ['QT_QPA_PLATFORM']='offscreen'
 import sys
 import tempfile
 import unittest
+import json
+import math
+from unittest.mock import patch
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tools'))
 from PySide6.QtCore import Qt, QPoint
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QDoubleSpinBox, QPushButton
 from deck_native import Flapper
+from deck_server import calibration_positions
 
 
 class FakeLink:
@@ -25,6 +29,38 @@ class FakePad:
 
 
 class NativeUITests(unittest.TestCase):
+    def test_individual_and_fish_heights_persist(self):
+        w=self.w; w.pool_dialog(); panel=w.overlays[-1]
+        panel.findChild(QDoubleSpinBox,'fishHeight').setValue(.3)
+        next(b for b in panel.findChildren(QPushButton) if b.text()=='Save').click()
+        w.beacon_dialog(1); panel=w.overlays[-1]
+        height=panel.findChild(QDoubleSpinBox,'beaconHeight'); height.setValue(.5)
+        save=next(b for b in panel.findChildren(QPushButton) if b.text()=='Save position')
+        save.click(); height.setValue(.6); save.click()
+        data=json.loads((Path(self.temp.name)/'pool.json').read_text())
+        self.assertEqual(data['fish_z'],.3); self.assertEqual(data['beacons'][0]['z'],.6)
+        self.assertEqual(data['beacons'][1]['z'],0)
+
+    def test_pool_calibration_captures_all_and_saves(self):
+        w=self.w; w.mode='ble'; points=calibration_positions(w.layout_data); results=[]
+        for point in points:
+            readings={}
+            for anchor in w.layout_data['beacons']:
+                distance=math.hypot(point['x']-anchor['x'],point['y']-anchor['y'])
+                readings[anchor['id']]={'rssi':-62-22*math.log10(distance),'spread':1,'count':20}
+            results.append((readings,{}))
+        w.task=lambda run,done:done(run(),'')
+        w.pool_calibration_dialog(); panel=w.overlays[-1]
+        capture=next(b for b in panel.findChildren(QPushButton) if b.text()=='Capture all')
+        with patch('deck_native.exchange',return_value='ok BLE mode'),patch('deck_native.capture_calibrations',side_effect=results):
+            for _ in points: capture.click()
+        save=next(b for b in panel.findChildren(QPushButton) if b.text()=='Save 5 beacons')
+        self.assertTrue(save.isEnabled()); save.click()
+        self.assertFalse(w.calibrating)
+        data=json.loads((Path(self.temp.name)/'pool.json').read_text())
+        for anchor in data['beacons']:
+            self.assertAlmostEqual(anchor['rssi1m'],-62); self.assertAlmostEqual(anchor['exponent'],2.2)
+
     def test_position_or_rejection_reason_appears_on_both_pages(self):
         w=self.w
         w.on_robot('status','state=ble control=ble beacons=1:-60:0','')

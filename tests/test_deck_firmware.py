@@ -14,14 +14,14 @@ class FirmwareTests(unittest.TestCase):
         overlay32='/steam/ubuntu12_32/gameoverlayrenderer.so'
         overlay64='/steam/ubuntu12_64/gameoverlayrenderer.so'
         preload=f'{overlay32}:/lib/keep.so {overlay64}:/lib/gameoverlayrenderer.so.backup'
-        with patch.dict(fw.os.environ, {'LD_PRELOAD':preload}):
+        with patch.object(fw.os, 'environ', {'LD_PRELOAD':preload}):
             env=fw.build_environment()
             self.assertEqual(env['LD_PRELOAD'],'/lib/keep.so:/lib/gameoverlayrenderer.so.backup')
             self.assertEqual(fw.os.environ['LD_PRELOAD'],preload)
             self.assertEqual(env['PYTHONUNBUFFERED'],'1')
-        with patch.dict(fw.os.environ, {'LD_PRELOAD':f'{overlay32} {overlay64}'}):
+        with patch.object(fw.os, 'environ', {'LD_PRELOAD':f'{overlay32} {overlay64}'}):
             self.assertNotIn('LD_PRELOAD',fw.build_environment())
-        with patch.dict(fw.os.environ, {}, clear=True):
+        with patch.object(fw.os, 'environ', {}):
             self.assertNotIn('LD_PRELOAD',fw.build_environment())
 
     def test_fish_board_target_survives_homing_target(self):

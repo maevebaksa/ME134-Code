@@ -13,9 +13,63 @@ from urllib.error import HTTPError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from deck_server import Bridge, DEFAULT_LAYOUT, PositionTracker, capture_calibration, fit_calibration, estimate_position, exchange, parse_readings, validate_layout
+from deck_server import calibration_positions, fit_pool_calibration, capture_calibrations
 
 
 class PoolTests(unittest.TestCase):
+    def test_heights_default_validate_and_correct_xy(self):
+        legacy=copy.deepcopy(DEFAULT_LAYOUT); legacy.pop('fish_z')
+        for anchor in legacy['beacons']: anchor.pop('z')
+        layout=validate_layout(legacy)
+        self.assertEqual(layout['fish_z'],0)
+        self.assertTrue(all(a['z']==0 for a in layout['beacons']))
+        layout['fish_z']=.3
+        for anchor,z in zip(layout['beacons'],(.5,.8,.1)): anchor['z']=z
+        readings={a['id']:(-59-20*math.log10(math.sqrt((.7-a['x'])**2+(.4-a['y'])**2+(a['z']-.3)**2)),0)
+                  for a in layout['beacons']}
+        for shift in (0,10):
+            moved=copy.deepcopy(layout); moved['fish_z']+=shift
+            for a in moved['beacons']: a['z']+=shift
+            result=estimate_position(moved,readings)
+            self.assertTrue(result['valid']); self.assertAlmostEqual(result['x'],.7); self.assertAlmostEqual(result['y'],.4)
+        for value in (-1,float('nan'),float('inf')):
+            with self.assertRaises(ValueError): validate_layout(dict(layout,fish_z=value))
+            bad=copy.deepcopy(layout); bad['beacons'][0]['z']=value
+            with self.assertRaises(ValueError): validate_layout(bad)
+
+    def test_pool_calibration_uses_all_points_and_slant_distances(self):
+        layout=validate_layout(DEFAULT_LAYOUT); layout['fish_z']=.1
+        for a in layout['beacons']: a['z']=.3
+        points=calibration_positions(layout)
+        self.assertEqual(len(points),5)
+        self.assertEqual(points[0],{'x':.3,'y':.15})
+        captures=[]
+        for point in points:
+            readings={}
+            for a in layout['beacons']:
+                distance=math.sqrt((point['x']-a['x'])**2+(point['y']-a['y'])**2+.2**2)
+                readings[a['id']]={'rssi':-63-23*math.log10(distance),'spread':1,'count':20}
+            captures.append(dict(point,readings=readings))
+        fits,errors=fit_pool_calibration(layout,captures)
+        self.assertFalse(errors); self.assertEqual(len(fits),3)
+        for fit in fits.values():
+            self.assertAlmostEqual(fit['rssi1m'],-63); self.assertAlmostEqual(fit['exponent'],2.3)
+        for capture in captures: del capture['readings'][2]
+        fits,errors=fit_pool_calibration(layout,captures)
+        self.assertEqual(set(fits),{1,3}); self.assertIn(2,errors)
+        self.assertFalse(fit_pool_calibration(layout,[captures[0],captures[0]])[0])
+
+    def test_batch_capture_samples_beacons_in_one_poll_and_can_cancel(self):
+        with patch('deck_server.time.sleep'), patch('deck_server.time.monotonic',side_effect=[i*.25 for i in range(24)]), \
+             patch('deck_server.exchange',return_value='beacons=1:-60:0,2:-70:0,3:-50:2000') as exchange_mock:
+            readings,errors=capture_calibrations('127.0.0.1',4210,[1,2,3,4])
+            self.assertEqual(set(readings),{1,2}); self.assertEqual(set(errors),{3,4})
+            self.assertEqual(exchange_mock.call_count,24)
+        cancel=threading.Event(); cancel.set()
+        with patch('deck_server.exchange') as exchange_mock:
+            with self.assertRaisesRegex(ValueError,'cancelled'): capture_calibrations('127.0.0.1',4210,[1],cancel)
+            exchange_mock.assert_not_called()
+
     def test_capture_freshness_and_statistics(self):
         with patch('deck_server.time.sleep'), patch('deck_server.time.monotonic', side_effect=[i*.25 for i in range(24)]), patch('deck_server.exchange', return_value='beacons=1:-60:0'):
             result = capture_calibration('127.0.0.1', 4210, 1)

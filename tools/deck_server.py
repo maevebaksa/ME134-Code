@@ -15,10 +15,10 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-DEFAULT_LAYOUT = {"width": 2.0, "height": 1.0, "beacons": [
-    {"id": 1, "x": 0.0, "y": 0.0, "rssi1m": -59, "exponent": 2.0},
-    {"id": 2, "x": 2.0, "y": 0.0, "rssi1m": -59, "exponent": 2.0},
-    {"id": 3, "x": 0.0, "y": 1.0, "rssi1m": -59, "exponent": 2.0}]}
+DEFAULT_LAYOUT = {"width": 2.0, "height": 1.0, "fish_z": 0.0, "beacons": [
+    {"id": 1, "x": 0.0, "y": 0.0, "z": 0.0, "rssi1m": -59, "exponent": 2.0},
+    {"id": 2, "x": 2.0, "y": 0.0, "z": 0.0, "rssi1m": -59, "exponent": 2.0},
+    {"id": 3, "x": 0.0, "y": 1.0, "z": 0.0, "rssi1m": -59, "exponent": 2.0}]}
 
 
 def finite(value, low, high):
@@ -33,6 +33,7 @@ def finite(value, low, high):
 def validate_layout(data):
     width = finite(data["width"], .1, 1000)
     height = finite(data["height"], .1, 1000)
+    fish_z = finite(data.get('fish_z', 0), 0, 1000)
     anchors, ids = [], set()
     if not 1 <= len(data["beacons"]) <= 16:
         raise ValueError("Configure 1 to 16 beacons")
@@ -43,9 +44,10 @@ def validate_layout(data):
         ids.add(identity)
         anchors.append({"id": int(identity), "x": finite(item["x"], 0, width),
                         "y": finite(item["y"], 0, height),
+                        "z": finite(item.get('z', 0), 0, 1000),
                         "rssi1m": finite(item.get("rssi1m", -59), -120, -10),
                         "exponent": finite(item.get("exponent", 2), 1, 6)})
-    return {"width": width, "height": height, "beacons": anchors}
+    return {"width": width, "height": height, "fish_z": fish_z, "beacons": anchors}
 
 
 def estimate_position(layout, readings, quality=None):
@@ -57,15 +59,16 @@ def estimate_position(layout, readings, quality=None):
             continue
         distance = 10 ** ((a["rssi1m"] - r[0]) / (10 * a["exponent"]))
         weight = (quality or {}).get(a["id"], 1) / (1 + r[1]/500)
-        anchors.append((a["x"], a["y"], distance, weight))
+        dz = a.get('z', 0) - layout.get('fish_z', 0)
+        anchors.append((a["x"], a["y"], distance, weight, dz))
     if len(anchors) < 3:
         return {"valid": False, "reason": "Need 3 fresh, non-collinear beacons"}
     aa = ab = bb = ac = bc = 0.0
     # All pairs avoid making one noisy reference beacon dominate the solution.
-    for i, (x0, y0, d0, w0) in enumerate(anchors):
-        for x, y, d, w in anchors[i+1:]:
+    for i, (x0, y0, d0, w0, z0) in enumerate(anchors):
+        for x, y, d, w, z in anchors[i+1:]:
             a, b = 2 * (x - x0), 2 * (y - y0)
-            c = d0*d0 - d*d + x*x + y*y - x0*x0 - y0*y0
+            c = d0*d0 - z0*z0 - d*d + z*z + x*x + y*y - x0*x0 - y0*y0
             weight = w*w0/(w+w0)
             aa += weight*a*a; ab += weight*a*b; bb += weight*b*b
             ac += weight*a*c; bc += weight*b*c
@@ -76,8 +79,9 @@ def estimate_position(layout, readings, quality=None):
     # Robust, weighted range fit: large residuals have bounded influence.
     for _ in range(12):
         aa = ab = bb = ac = bc = 0.0
-        for ax, ay, d, weight in anchors:
-            distance = max(.001, math.hypot(x-ax, y-ay))
+        for ax, ay, d, weight, dz in anchors:
+            # Fit slant ranges at the configured fish height, solving only X/Y.
+            distance = max(.001, math.sqrt((x-ax)**2 + (y-ay)**2 + dz*dz))
             error = distance-d
             weight *= min(1, .25/max(abs(error), .001))
             a, b = (x-ax)/distance, (y-ay)/distance
@@ -89,7 +93,8 @@ def estimate_position(layout, readings, quality=None):
         step = max(1, math.hypot(dx, dy)/.5)
         x -= dx/step; y -= dy/step
         if math.hypot(dx, dy) < .0001: break
-    residual = math.sqrt(sum(w*(math.hypot(x-ax, y-ay)-d)**2 for ax, ay, d, w in anchors)/sum(a[3] for a in anchors))
+    residual = math.sqrt(sum(w*(math.sqrt((x-ax)**2+(y-ay)**2+dz*dz)-d)**2
+                             for ax, ay, d, w, dz in anchors)/sum(a[3] for a in anchors))
     if residual > max(.25, math.hypot(layout["width"], layout["height"])*.2):
         return {"valid": False, "reason": "Beacon ranges disagree; recalibrate or reposition antennas", "residual": residual}
     if not 0 <= x <= layout["width"] or not 0 <= y <= layout["height"]:
@@ -165,24 +170,61 @@ def fit_calibration(points):
     return {"rssi1m": intercept, "exponent": exponent, "residual": residual}
 
 
-def capture_calibration(ip, port, identity):
-    values, observed_at = [], -math.inf
+def calibration_positions(layout):
+    return [{'x': round(layout['width']*x,2), 'y': round(layout['height']*y,2)}
+            for x,y in ((.15,.15),(.85,.15),(.85,.85),(.15,.85),(.5,.5))]
+
+
+def fit_pool_calibration(layout, captures):
+    fitted, errors = {}, {}
+    for anchor in layout['beacons']:
+        points = []
+        for capture in captures:
+            sample = capture['readings'].get(anchor['id'])
+            if sample is None: continue
+            distance = math.sqrt((capture['x']-anchor['x'])**2 + (capture['y']-anchor['y'])**2
+                                 + (layout.get('fish_z',0)-anchor.get('z',0))**2)
+            # Near-field points cannot be used by the distance model.
+            if distance >= .15: points.append(dict(sample, distance=distance))
+        try: fitted[anchor['id']] = fit_calibration(points)
+        except ValueError as exc: errors[anchor['id']] = str(exc)
+    return fitted, errors
+
+
+def capture_calibrations(ip, port, identities, cancel=None):
+    values = {identity: [] for identity in identities}
+    observed_at = {identity: -math.inf for identity in values}
+    def pause(seconds):
+        if cancel is None: time.sleep(seconds)
+        elif cancel.wait(seconds): raise ValueError('Capture cancelled')
     # Allow firmware median/EMA to settle after the fish was moved.
-    time.sleep(2)
+    pause(2)
     for _ in range(24):
         try:
-            reading = parse_readings(exchange(ip, port, "beacons")).get(identity)
+            readings = parse_readings(exchange(ip, port, "beacons"))
             now = time.monotonic()
-            if reading and reading[1] < 500 and now-reading[1]/1000 > observed_at+.05:
-                values.append(reading[0]); observed_at = now-reading[1]/1000
+            for identity in values:
+                reading = readings.get(identity)
+                if reading and reading[1] < 500 and now-reading[1]/1000 > observed_at[identity]+.05:
+                    values[identity].append(reading[0]); observed_at[identity] = now-reading[1]/1000
         except socket.timeout:
             pass
-        time.sleep(.25)
-    if len(values) < 8: raise ValueError("Too few fresh samples; check BLE mode and antenna placement")
-    center = statistics.median(values)
-    spread = statistics.pstdev(values)
-    if spread > 6: raise ValueError("Signal is unstable; hold the fish still and repeat")
-    return {"rssi": center, "spread": spread, "count": len(values)}
+        pause(.25)
+    result, errors = {}, {}
+    for identity, samples in values.items():
+        if len(samples) < 8:
+            errors[identity] = 'Too few fresh samples; check BLE mode and antenna placement'
+        elif statistics.pstdev(samples) > 6:
+            errors[identity] = 'Signal is unstable; hold the fish still and repeat'
+        else:
+            result[identity] = {'rssi':statistics.median(samples), 'spread':statistics.pstdev(samples), 'count':len(samples)}
+    return result, errors
+
+
+def capture_calibration(ip, port, identity):
+    result, errors = capture_calibrations(ip, port, [identity])
+    if identity in errors: raise ValueError(errors[identity])
+    return result[identity]
 
 
 def parse_readings(status):

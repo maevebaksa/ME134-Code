@@ -244,6 +244,11 @@ Enter width and height in metres. Coordinates start at the pool's top-left: +X r
 +Y down. Enter each board's unique ID and its measured X/Y position, then choose
 **Save position** in that beacon’s dialog. Set dimensions in **Beacons → Pool → Edit**.
 The initial five-beacon layout is only an example; enter measured positions.
+Set **Fish antenna height** in Pool → Edit and each beacon's **Z · antenna height**
+in its individual dialog. Use the same zero level for all heights (for example,
+the pool bottom). Each beacon shows its offset above/below the fish plane.
+The XY solver fits antenna-to-antenna slant distances at the configured fish
+height; it does not estimate changing depth. Older layouts default to zero height.
 Save location: `~/.config/flapper/pool.json`.
 
 Choose a destination and **Swim to beacon**. The fish uses that beacon's
@@ -267,7 +272,7 @@ missing heading. External visual tracking would be needed for reliable XY path c
 
 ## Filtering and measured-distance calibration
 
-The fish now applies a five-packet median before a time-based RSSI smoother
+The fish now applies a three-packet median before a time-based RSSI smoother
 (600 ms time constant). This rejects isolated spikes while still following sustained
 signal changes. Reflash the **S3 fish** to get this improvement; C6 beacon firmware
 and the Android app do not need an update for this change.
@@ -280,7 +285,24 @@ inconsistent range fits are hidden, and missing telemetry clears the displayed
 position instead of predicting movement. Filtering adds lag; a smooth track is
 still not proof of accuracy. Homing remains onboard RSSI homing, not XY navigation.
 
-On the Deck, select BLE, then **Beacons → beacon ID → Calibrate**:
+For simultaneous calibration, select BLE, then **Beacons → Calibrate pool**:
+
+1. Save the pool dimensions, beacon X/Y/Z coordinates, and fish antenna height.
+2. Follow the five suggested points: four inset corners and the centre. Each
+   point shows X/Y coordinates calculated from the pool dimensions.
+3. Place the fish antenna at the marked point and configured height, hold it
+   still, and press **Capture all**. One capture samples all configured beacons
+   together for approximately eight seconds; no individual distances are needed.
+4. Repeat at the other points. Retaking a point replaces its previous capture.
+5. **Save N beacons** saves only valid fits and preserves the other calibrations.
+   Missing/noisy readings or insufficient distance variation can require retries
+   or individual calibration. Captures are temporary until saved.
+
+The fit computes each slant distance from the point, beacon coordinates, and
+height difference. Check the resulting estimate at a separate known location.
+Recalibrate after changing transmit power or antenna placement.
+
+Individual calibration remains under **Beacons → beacon ID → Calibrate**:
 
 1. Connect to the fish and save the correct pool layout and beacon IDs.
 2. Choose a beacon and hold the fish still at a measured antenna-to-antenna
