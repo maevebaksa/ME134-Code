@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch, MagicMock
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tools'))
 import deck_firmware as fw
-from deck_native_core import boost_beacon
+from deck_native_core import boost_beacon, set_beacon_power
 
 
 class FirmwareTests(unittest.TestCase):
@@ -60,3 +60,10 @@ class FirmwareTests(unittest.TestCase):
             self.assertEqual(http.call_args.args[0].data,b'id=2&tx=9')
             response.read.return_value=b'device=beacon id=2 mac=ABC tx_actual=-12'
             with self.assertRaises(ValueError): boost_beacon(2,{'ip':'192.168.8.100','mac':'ABC'})
+
+    def test_lower_power_is_sent_and_verified(self):
+        with patch('deck_native_core.exchange',return_value='device=beacon id=2 mac=ABC'), patch('deck_native_core.urlopen') as http:
+            http.return_value.__enter__.return_value.read.return_value=b'device=beacon id=2 mac=ABC tx_actual=-6'
+            set_beacon_power(2,{'ip':'192.168.8.100','mac':'ABC'},-6)
+            self.assertEqual(http.call_args.args[0].data,b'id=2&tx=-6')
+            with self.assertRaises(ValueError): set_beacon_power(2,{'ip':'192.168.8.100'},10)

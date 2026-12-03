@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, 
     QCheckBox, QProgressBar, QFrame)
 
 from deck_native_core import DriveIntent, RobotLink, Telemetry, resize_beacons, write_json, boost_beacon
+from deck_native_core import BEACON_POWER_LEVELS, beacon_status, set_beacon_power
 from deck_firmware import install_firmware
 from deck_server import (DEFAULT_LAYOUT, PositionTracker, capture_calibration, discover,
                          exchange, fit_calibration, robot_address, update_controller, validate_layout)
@@ -763,6 +764,30 @@ class Flapper(QWidget):
             b = button(name,lambda c=command:self.beacon_action(identity,c,status,cancel,buttons))
             b.setEnabled(bool(ip)); controls.addWidget(b); buttons.append(b)
         box.addLayout(controls); box.addWidget(status)
+        power=InlineChoice(self)
+        for value in BEACON_POWER_LEVELS: power.addItem(f'{value:+d} dBm',value)
+        power.setEnabled(False)
+        address=self.beacon_addresses.get(str(identity),{}).copy()
+        def applied(result,error):
+            if d.closed: return
+            apply_power.setEnabled(True)
+            status.setText(error or f"Power {result['tx_actual']} dBm · Recalibrate RSSI")
+        def apply():
+            apply_power.setEnabled(False); status.setText('Setting power…')
+            selected=power.currentData()
+            self.task(lambda:set_beacon_power(identity,address,selected),applied)
+        apply_power=button('Set power',apply); apply_power.setEnabled(False)
+        box.addLayout(row(label('Transmit'),power,apply_power))
+        def loaded(result,error):
+            if d.closed: return
+            if error: status.setText(error); return
+            actual=int(result.get('tx_actual',result.get('tx',9)))
+            index=power.findData(actual)
+            if index>=0: power.setCurrentIndex(index)
+            else: power.setCurrentIndex(power.findData(9))
+            status.setText(f'Current power {actual:+d} dBm')
+            power.setEnabled(True); apply_power.setEnabled(True)
+        if ip: self.task(lambda:beacon_status(identity,address),loaded)
         box.addWidget(button('Update firmware',lambda:self.firmware_update(identity)))
         d.open()
 

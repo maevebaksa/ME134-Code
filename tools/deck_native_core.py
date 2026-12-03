@@ -10,19 +10,32 @@ from urllib.request import Request, urlopen
 from deck_server import exchange, parse_readings, validate_layout, robot_address
 
 
-def boost_beacon(identity, address):
-    ip = robot_address(address['ip'])
-    def verify(reply):
-        fields = dict(p.split('=',1) for p in reply.split() if '=' in p)
-        if fields.get('device')!='beacon' or fields.get('id')!=str(identity) or (address.get('mac') and fields.get('mac')!=address['mac']):
-            raise ValueError('Beacon identity changed; Find again')
-        return fields
-    verify(exchange(ip,4211,'status',timeout=1))
-    request = Request(f'http://{ip}/configure',data=urlencode({'id':identity,'tx':9}).encode(),
-                      headers={'Content-Type':'application/x-www-form-urlencoded'},method='POST')
-    with urlopen(request,timeout=5) as response: fields=verify(response.read(4096).decode())
-    if fields.get('tx_actual')!='9': raise ValueError('Beacon did not confirm +9 dBm')
+BEACON_POWER_LEVELS = (-12,-9,-6,-3,0,3,6,9)
+
+
+def beacon_status(identity,address):
+    return verify_beacon(exchange(robot_address(address['ip']),4211,'status',timeout=1),identity,address)
+
+
+def verify_beacon(reply,identity,address):
+    fields = dict(p.split('=',1) for p in reply.split() if '=' in p)
+    if fields.get('device')!='beacon' or fields.get('id')!=str(identity) or (address.get('mac') and fields.get('mac')!=address['mac']):
+        raise ValueError('Beacon identity changed; Find again')
     return fields
+
+
+def set_beacon_power(identity, address, power):
+    if power not in BEACON_POWER_LEVELS: raise ValueError('Unsupported beacon power')
+    ip = robot_address(address['ip'])
+    beacon_status(identity,address)
+    request = Request(f'http://{ip}/configure',data=urlencode({'id':identity,'tx':power}).encode(),
+                      headers={'Content-Type':'application/x-www-form-urlencoded'},method='POST')
+    with urlopen(request,timeout=5) as response: fields=verify_beacon(response.read(4096).decode(),identity,address)
+    if fields.get('tx_actual')!=str(power): raise ValueError(f'Beacon did not confirm {power:+d} dBm')
+    return fields
+
+
+def boost_beacon(identity,address): return set_beacon_power(identity,address,9)
 
 
 def write_json(path, data):

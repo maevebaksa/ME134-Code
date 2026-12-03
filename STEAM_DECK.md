@@ -342,6 +342,11 @@ These diagnostics do not replace checking the board's power supply or serial log
 beacon firmware. New firmware migrates the old low-power default once. Recalibrate
 RSSI after changing transmit power.
 
+For individual adjustment, select a beacon number and use **Transmit → Set power**.
+The panel reads the current radio power before enabling changes. WROOM settings
+range from −12 to +9 dBm in 3 dB steps, persist on the beacon, and are verified
+after applying. Recalibrate that beacon after each power change.
+
 Each board needs one USB flash of this version before Wi-Fi updates are available.
 After that, use **Settings → Update fish firmware** or **Beacons → select a beacon →
 Update firmware**. Wake sleeping beacons first. Keep the Deck app open until the

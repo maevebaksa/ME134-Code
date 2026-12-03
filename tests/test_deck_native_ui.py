@@ -157,5 +157,22 @@ class NativeUITests(unittest.TestCase):
         w.on_robot('status','state=standby control=manual boot_id=two reset=brownout','')
         self.assertIn('brownout',w.notice.text())
 
+    def test_beacon_power_loads_actual_value_and_changes_it(self):
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QPushButton
+        from deck_native import InlineChoice
+        w=self.w; w.beacon_addresses={'1':{'ip':'192.168.8.113','mac':'ABC'}}
+        pending=[]; w.task=lambda run,done:pending.append((run,done))
+        w.beacon_dialog(1); self.app.processEvents(); panel=w.overlays[-1]
+        self.assertTrue(w.rect().contains(panel.panel.geometry()))
+        apply=next(b for b in panel.findChildren(QPushButton) if b.text()=='Set power')
+        self.assertFalse(apply.isEnabled())
+        pending[0][1]({'tx_actual':'6'},'')
+        choice=panel.findChild(InlineChoice); self.assertEqual(choice.currentData(),6)
+        choice.setCurrentIndex(choice.findData(-3)); apply.click()
+        with patch('deck_native.set_beacon_power',return_value={'tx_actual':'-3'}) as change:
+            result=pending[1][0](); change.assert_called_once_with(1,w.beacon_addresses['1'],-3)
+        pending[1][1](result,''); self.assertTrue(apply.isEnabled())
+
 
 if __name__=='__main__': unittest.main()
