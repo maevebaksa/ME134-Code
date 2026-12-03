@@ -25,9 +25,9 @@ from deck_firmware import install_firmware
 from deck_updates import check_updates
 from deck_reverse_ble import reverse_readings, reverse_layout, homing_sample
 from fish_logs import collect as collect_fish_logs
-from deck_server import (DEFAULT_LAYOUT, PositionTracker, capture_calibration, discover,
+from deck_server import (DEFAULT_LAYOUT, PositionTracker, discover,
                          exchange, fit_calibration, robot_address, update_controller, validate_layout,
-                         calibration_positions, capture_calibrations, capture_until_ready, fit_pool_calibration)
+                         calibration_positions, capture_until_ready, fit_pool_calibration)
 
 STYLE = '''
 * {font-family: "Segoe UI", "Noto Sans", sans-serif; font-size: 18px; color: #e0e3e8;}
@@ -130,6 +130,18 @@ class CalibrationCapture:
             if cancel.is_set(): result,error=None,'Capture cancelled'
             done(result,error)
         self.owner.task(lambda:work(cancel,progress),finished)
+
+
+def confirm_calibration_mode(endpoint, command, cancel, progress):
+    while not cancel.is_set():
+        try:
+            reply=exchange(*endpoint,command,timeout=2)
+            if not reply.startswith('ok'): raise ValueError('Fish did not confirm calibration mode')
+            return
+        except OSError:
+            progress('Waiting for fish · Retrying connection…')
+            if cancel.wait(.5): break
+    raise ValueError('Capture cancelled')
 
 
 def button(text, callback=None, role=None):
@@ -1266,17 +1278,8 @@ class Flapper(QWidget):
         def take():
             index=choice.currentData(); endpoint=self.link.endpoint
             def run(cancel,progress):
-                if cancel.is_set(): raise ValueError('Capture cancelled')
-                while True:
-                    try:
-                        reply=exchange(*endpoint,command,timeout=2)
-                        if not reply.startswith('ok'): raise ValueError('Fish did not confirm calibration mode')
-                        break
-                    except OSError:
-                        progress('Waiting for fish · Retrying connection…')
-                        if cancel.wait(.5): raise ValueError('Capture cancelled')
                 read=(lambda:reverse_readings(addresses,fish_mac)[0]) if reverse else None
-                return capture_until_ready(*endpoint,[a['id'] for a in layout['beacons']],cancel,read=read,progress=progress,capture=capture_calibrations)
+                return capture_until_ready(*endpoint,[a['id'] for a in layout['beacons']],cancel,read=read,progress=progress,prepare=lambda:confirm_calibration_mode(endpoint,command,cancel,progress))
             def done(result,error):
                 if d.closed: return
                 if error: status.setText(error)
@@ -1321,7 +1324,8 @@ class Flapper(QWidget):
                 else:
                     points.append(dict(result,distance=measured)); values.setText(f'{len(points)} samples'); status.setText(f"{result['rssi']:.1f} dBm")
                 fit.setEnabled(len(points)>=2)
-            session.start(lambda cancel,progress:capture_until_ready(*endpoint,[identity],cancel,progress=progress)[0][identity],done)
+            session.start(lambda cancel,progress:capture_until_ready(*endpoint,[identity],cancel,progress=progress,
+                prepare=lambda:confirm_calibration_mode(endpoint,'ble',cancel,progress))[0][identity],done)
         def save():
             try:
                 result = fit_calibration(points)

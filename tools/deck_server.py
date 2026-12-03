@@ -194,52 +194,90 @@ def fit_pool_calibration(layout, captures):
     return fitted, errors
 
 
-def capture_calibrations(ip, port, identities, cancel=None, read=None, progress=None):
-    values = {identity: [] for identity in identities}
-    observed_at = {identity: -math.inf for identity in values}
+def capture_calibrations(ip, port, identities, cancel=None, read=None, progress=None, history=None):
+    # History belongs to this stationary pool point, never to another capture.
+    history = history if history is not None else {}
+    values = history.setdefault('values', {})
+    observed_at = history.setdefault('observed_at', {})
+    for identity in identities:
+        values.setdefault(identity, [])
+        observed_at.setdefault(identity, -math.inf)
+    result, errors = {}, {}
     def pause(seconds):
         if cancel is None: time.sleep(seconds)
         elif cancel.wait(seconds): raise ValueError('Capture cancelled')
-    # Allow firmware median/EMA to settle after the fish was moved.
-    if progress: progress({i: 0 for i in values})
-    pause(2)
+    def report():
+        if progress:
+            progress({i: {'count': len(values[i]),
+                          'spread': statistics.pstdev(values[i]) if values[i] else 0,
+                          'accepted': i in result} for i in identities})
+    report()
+    if not history.get('settled'):
+        pause(2)
+        history['settled'] = True
     for _ in range(24):
+        if cancel is not None and cancel.is_set(): raise ValueError('Capture cancelled')
         try:
-            readings = read() if read else parse_readings(exchange(ip, port, "beacons"))
+            if read:
+                readings = read()
+            else:
+                reply = exchange(ip, port, 'beacons', timeout=.75)
+                if reply.startswith('err'): raise ValueError(reply[4:])
+                readings = parse_readings(reply)
             now = time.monotonic()
-            for identity in values:
+            for identity in identities:
+                if identity in result: continue
                 reading = readings.get(identity)
                 if reading and reading[1] < 500 and now-reading[1]/1000 > observed_at[identity]+.05:
                     values[identity].append(reading[0]); observed_at[identity] = now-reading[1]/1000
+                    values[identity][:] = values[identity][-24:]
+                    samples = values[identity]
+                    spread = statistics.pstdev(samples)
+                    if len(samples) >= 8 and spread <= 6:
+                        result[identity] = {'rssi': statistics.median(samples), 'spread': spread, 'count': len(samples)}
         except OSError:
             pass
-        if progress: progress({i: len(samples) for i, samples in values.items()})
+        report()
+        if len(result) == len(identities): break
         pause(.25)
-    result, errors = {}, {}
-    for identity, samples in values.items():
-        if len(samples) < 8:
-            errors[identity] = 'Too few fresh samples; check BLE mode and antenna placement'
-        elif statistics.pstdev(samples) > 6:
-            errors[identity] = 'Signal is unstable; hold the fish still and repeat'
-        else:
-            result[identity] = {'rssi':statistics.median(samples), 'spread':statistics.pstdev(samples), 'count':len(samples)}
+    for identity in identities:
+        if identity not in result:
+            errors[identity] = 'Signal is unstable' if len(values[identity]) >= 8 else 'Too few fresh samples'
     return result, errors
 
 
-def capture_until_ready(ip, port, identities, cancel, read=None, progress=None, capture=None):
-    """Retain accepted readings and retry only unfinished beacons until cancelled."""
+def capture_until_ready(ip, port, identities, cancel, read=None, progress=None, capture=None, prepare=None):
+    """Keep fresh samples across windows and accept each beacon as soon as stable."""
+    custom_capture = capture
     capture = capture or capture_calibrations
-    identities = list(dict.fromkeys(identities)); accepted = {}; attempt = 0; errors = {}
+    identities = list(dict.fromkeys(identities)); accepted = {}; attempt = 0; history = {}
     while len(accepted) < len(identities):
         if cancel.is_set(): raise ValueError('Capture cancelled')
         attempt += 1
+        if prepare: prepare()
         pending = [i for i in identities if i not in accepted]
-        def report(counts):
-            if progress:
-                details = ' · '.join(f'{i}: {counts.get(i, 0)}/8' +
-                    (' unstable' if errors.get(i, '').startswith('Signal') else '') for i in pending)
-                progress(f'Attempt {attempt} · {len(accepted)}/{len(identities)} ready\nSamples {details}')
-        result, errors = capture(ip, port, pending, cancel, read=read, progress=report)
+        def report(states):
+            if not progress: return
+            current = [i for i in pending if isinstance(states.get(i), dict) and states[i].get('accepted')]
+            details = []
+            for i in identities:
+                if i in accepted or i in current:
+                    details.append(f'{i}: accepted'); continue
+                state = states.get(i, {})
+                count = state.get('count', 0) if isinstance(state, dict) else state
+                spread = state.get('spread', 0) if isinstance(state, dict) else 0
+                details.append(f'{i}: ' + (f'unstable ({spread:.1f} dB)' if count >= 8 and spread > 6
+                                          else f'{count}/8 samples' if count else 'waiting for signal'))
+            progress(f'Attempt {attempt} · {len(accepted)+len(current)}/{len(identities)} accepted\n' + ' · '.join(details))
+        try:
+            kwargs = {} if custom_capture else {'history': history}
+            result, errors = capture(ip, port, pending, cancel, read=read, progress=report, **kwargs)
+        except ValueError as exc:
+            # Wi-Fi loss puts firmware in standby. Reconfirm scan mode next window.
+            if str(exc) != 'select ble mode first' or not prepare: raise
+            if progress: progress('BLE scan stopped · Reconnecting…')
+            if cancel.wait(.5): raise ValueError('Capture cancelled')
+            continue
         if cancel.is_set(): raise ValueError('Capture cancelled')
         accepted.update(result)
     return accepted, {}

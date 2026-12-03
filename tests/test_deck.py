@@ -28,7 +28,33 @@ class PoolTests(unittest.TestCase):
         result,errors=capture_until_ready('',0,[1,2,3],cancel,progress=progress.append,capture=capture)
         self.assertEqual(calls,[[1,2,3],[2,3],[2]])
         self.assertEqual(set(result),{1,2,3}); self.assertFalse(errors)
-        self.assertIn('Attempt 3 · 2/3 ready',progress[-1]); self.assertIn('2: 12/8 unstable',progress[-1])
+        self.assertIn('Attempt 3 · 2/3 accepted',progress[-1]); self.assertIn('1: accepted',progress[-1])
+
+    def test_partial_samples_survive_windows_and_accept_immediately(self):
+        history={}; reports=[]
+        with patch('deck_server.time.sleep'), patch('deck_server.time.monotonic',side_effect=[i*.25 for i in range(24)]):
+            samples=iter([{1:(-60,0)}]*4+[{}]*20)
+            result,errors=capture_calibrations('',0,[1],read=lambda:next(samples),history=history)
+        self.assertFalse(result); self.assertEqual(len(history['values'][1]),4)
+        with patch('deck_server.time.sleep'), patch('deck_server.time.monotonic',side_effect=[6+i*.25 for i in range(4)]):
+            result,errors=capture_calibrations('',0,[1],read=lambda:{1:(-60,0)},history=history,progress=reports.append)
+        self.assertEqual(result[1]['count'],8); self.assertFalse(errors)
+        self.assertTrue(reports[-1][1]['accepted'])
+
+    def test_unstable_samples_are_not_accepted_and_status_reports_spread(self):
+        reports=[]
+        with patch('deck_server.time.sleep'), patch('deck_server.time.monotonic',side_effect=[i*.25 for i in range(24)]):
+            samples=iter([{1:(-40 if i%2 else -80,0)} for i in range(24)])
+            result,errors=capture_calibrations('',0,[1],read=lambda:next(samples),progress=reports.append)
+        self.assertFalse(result); self.assertIn('unstable',errors[1])
+        self.assertEqual(reports[-1][1]['count'],24); self.assertEqual(reports[-1][1]['spread'],20)
+
+    def test_scan_stopped_after_disconnect_is_reconfirmed(self):
+        from unittest.mock import Mock
+        prepare=Mock(); cancel=threading.Event()
+        with patch('deck_server.capture_calibrations',side_effect=[ValueError('select ble mode first'),({1:{'count':8}}, {})]), patch.object(cancel,'wait',return_value=False):
+            result,errors=capture_until_ready('',0,[1],cancel,prepare=prepare)
+        self.assertEqual(prepare.call_count,2); self.assertEqual(result[1]['count'],8)
 
     def test_retry_cancellation_rejects_late_success(self):
         cancel=threading.Event()
@@ -93,7 +119,7 @@ class PoolTests(unittest.TestCase):
     def test_capture_freshness_and_statistics(self):
         with patch('deck_server.time.sleep'), patch('deck_server.time.monotonic', side_effect=[i*.25 for i in range(24)]), patch('deck_server.exchange', return_value='beacons=1:-60:0'):
             result = capture_calibration('127.0.0.1', 4210, 1)
-            self.assertEqual(result, {"rssi":-60,"spread":0,"count":24})
+            self.assertEqual(result, {"rssi":-60,"spread":0,"count":8})
         with patch('deck_server.time.sleep'), patch('deck_server.exchange', return_value='beacons=1:-60:2000'):
             with self.assertRaises(ValueError): capture_calibration('127.0.0.1', 4210, 1)
 

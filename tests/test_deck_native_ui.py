@@ -187,7 +187,7 @@ class NativeUITests(unittest.TestCase):
         w.task=lambda run,done:done(run(),'')
         w.pool_calibration_dialog(); panel=w.overlays[-1]
         capture=next(b for b in panel.findChildren(QPushButton) if b.text()=='Capture all')
-        with patch('deck_native.exchange',return_value='ok BLE mode'),patch('deck_native.capture_calibrations',side_effect=results):
+        with patch('deck_native.exchange',return_value='ok BLE mode'),patch('deck_server.capture_calibrations',side_effect=results):
             for _ in points: capture.click()
         save=next(b for b in panel.findChildren(QPushButton) if b.text()=='Save 5 beacons')
         self.assertTrue(save.isEnabled()); save.click()
