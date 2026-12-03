@@ -20,7 +20,12 @@ def build_progress(stage,elapsed,quiet,line):
     return f'{stage} {clock}{idle}'+(' · '+line[-100:] if line else '')
 
 
-def fields(reply): return dict(p.split('=',1) for p in reply.split() if '=' in p)
+def fields(reply):
+    result = dict(p.split('=',1) for p in reply.split() if '=' in p)
+    # Fish telemetry also uses target=<beacon ID>. The explicit firmware marker
+    # exists on already-flashed devices and must take precedence over that ID.
+    if 'flapper-target' in result: result['target'] = result['flapper-target']
+    return result
 
 
 def validate_image(image,target):
@@ -43,8 +48,10 @@ def install_firmware(ip,port,identity,mac,progress,cancel,repo=None):
         return value
     current=verify(exchange(ip,port,'status',timeout=2))
     target=current.get('target')
-    if current.get('ota')!='1' or target not in TARGETS:
+    if current.get('ota')!='1':
         raise ValueError('One USB flash is required to install Wi-Fi update support')
+    if target not in TARGETS:
+        raise ValueError('Device supports Wi-Fi updates, but its board type was not recognized')
     if identity is None:
         if not exchange(ip,port,'standby',timeout=2).startswith('ok'): raise ValueError('Fish did not confirm stop')
     logs=Path.home()/'.local/state/flapper'; logs.mkdir(parents=True,exist_ok=True)

@@ -13,8 +13,8 @@ from urllib.request import urlopen
 
 os.environ.setdefault('PYGAME_HIDE_SUPPORT_PROMPT', '1')
 os.environ.setdefault('SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS', '1')
-from PySide6.QtCore import Qt, QTimer, Signal, QObject, QPointF, QRectF
-from PySide6.QtGui import QColor, QPainter, QPen, QPixmap, QKeyEvent, QFontDatabase
+from PySide6.QtCore import Qt, QTimer, Signal, QObject, QPointF, QRectF, QEvent
+from PySide6.QtGui import QColor, QPainter, QPen, QPixmap, QKeyEvent, QFontDatabase, QMouseEvent
 from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QStackedWidget, QSlider, QLineEdit, QSpinBox, QDoubleSpinBox,
     QCheckBox, QProgressBar, QFrame)
@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, 
 from deck_native_core import DriveIntent, RobotLink, Telemetry, resize_beacons, write_json, boost_beacon
 from deck_native_core import BEACON_POWER_LEVELS, beacon_status, set_beacon_power
 from deck_firmware import install_firmware
+from deck_updates import check_updates
 from fish_logs import collect as collect_fish_logs
 from deck_server import (DEFAULT_LAYOUT, PositionTracker, capture_calibration, discover,
                          exchange, fit_calibration, robot_address, update_controller, validate_layout)
@@ -64,8 +65,37 @@ def label(text, role=None):
     return widget
 
 
+class TouchButton(QPushButton):
+    def __init__(self,*args):
+        super().__init__(*args); self.setAttribute(Qt.WA_AcceptTouchEvents); self.touch_id=None
+
+    def event(self,event):
+        kind=event.type()
+        if kind in (QEvent.TouchBegin,QEvent.TouchUpdate,QEvent.TouchEnd,QEvent.TouchCancel):
+            points=event.points()
+            if kind==QEvent.TouchBegin and points: self.touch_id=points[0].id()
+            point=next((p for p in points if p.id()==self.touch_id),None)
+            if self.touch_id is not None:
+                pos=point.position() if point else QPointF(-1,-1)
+                if kind==QEvent.TouchCancel: pos=QPointF(-1,-1)
+                ending=kind in (QEvent.TouchEnd,QEvent.TouchCancel)
+                if ending:
+                    # A cancelled touch may have no final move. Send that move
+                    # so hold controls emit released even when ending outside.
+                    move=QMouseEvent(QEvent.MouseMove,pos,QPointF(self.mapToGlobal(pos.toPoint())),Qt.NoButton,Qt.LeftButton,Qt.NoModifier)
+                    QApplication.sendEvent(self,move)
+                mouse_kind=QEvent.MouseButtonRelease if ending else QEvent.MouseButtonPress if kind==QEvent.TouchBegin else QEvent.MouseMove
+                btn=Qt.NoButton if kind==QEvent.TouchUpdate else Qt.LeftButton
+                buttons=Qt.NoButton if ending else Qt.LeftButton
+                mouse=QMouseEvent(mouse_kind,pos,QPointF(self.mapToGlobal(pos.toPoint())),btn,buttons,Qt.NoModifier)
+                QApplication.sendEvent(self,mouse)
+                if ending: self.touch_id=None
+            event.accept(); return True
+        return super().event(event)
+
+
 def button(text, callback=None, role=None):
-    widget = QPushButton(text)
+    widget = TouchButton(text)
     widget.setFocusPolicy(Qt.StrongFocus)
     if role: widget.setObjectName(role)
     if callback: widget.clicked.connect(lambda _=False: callback())
@@ -119,6 +149,7 @@ class InlinePanel(QFrame):
         self.owner.intent.reset(); self.owner.swim_held = False
         self.owner.overlays.append(self)
         self.setGeometry(self.owner.rect()); self.show(); self.raise_()
+        for control in self.owner.nav+[self.owner.stop_button]: control.raise_()
         controls = self.panel.findChildren(QPushButton)
         if controls: controls[0].setFocus()
 
@@ -137,7 +168,7 @@ class InlinePanel(QFrame):
         else: super().keyPressEvent(event)
 
 
-class InlineChoice(QPushButton):
+class InlineChoice(TouchButton):
     currentIndexChanged = Signal(int)
 
     def __init__(self, owner):
@@ -499,7 +530,8 @@ class Flapper(QWidget):
         box.addWidget(self.trim_label); box.addWidget(self.trim)
         self.reverse = QCheckBox('Reverse left / right'); box.addWidget(self.reverse)
         box.addWidget(button('Save steering', self.save_steering, 'primary')); box.addStretch()
-        self.update_button = button('Update app', self.update_app); box.addWidget(self.update_button)
+        self.update_button = button('Update app', self.update_app)
+        box.addLayout(row(button('Check for updates',self.updates_dialog),self.update_button))
         box.addWidget(button('Update fish firmware',lambda:self.firmware_update()))
         box.addWidget(button('Exit', self.close)); body.addWidget(right, 1); self.pages.addWidget(page)
 
@@ -519,6 +551,8 @@ class Flapper(QWidget):
         self.camera_settings_button.setVisible(camera); self.detection_button.setVisible(camera); self.vision_info.setVisible(camera)
 
     def set_page(self, page, initial=False):
+        if not initial:
+            for panel in list(reversed(self.overlays)): panel.reject()
         if not initial and self.intent.was_driving: self.stop()
         self.intent.reset(); self.swim_held = False; self.page = page; self.pages.setCurrentIndex(page)
         for i, b in enumerate(self.nav): b.setChecked(i == page)
@@ -576,6 +610,7 @@ class Flapper(QWidget):
         self.link.command(mode, 'mode:'+mode)
 
     def stop(self):
+        for panel in list(reversed(self.overlays)): panel.reject()
         self.camera_generation+=1
         self.intent.reset(); self.swim_held = False; self.touch = (0.,0.,False)
         self.link.command('standby', 'stop'); self.mode = 'manual'; self.show_mode()
@@ -858,16 +893,17 @@ class Flapper(QWidget):
                 ids.append(number(int(mapping[index]),-1,586))
             box.addLayout(row(*[label(t) for t in ['Forward','Right','Left','Stop']]))
             box.addLayout(row(*ids))
-            mirror=QCheckBox('Mirror'); mirror.setChecked(f.get('tagmirror','0')=='1')
-            flip=QCheckBox('Flip vertically'); flip.setChecked(f.get('tagflip','1')=='1')
-            box.addLayout(row(mirror,flip))
+        orientation='tag' if tag else 'yellow'
+        mirror=QCheckBox('Mirror'); mirror.setChecked(f.get(orientation+'mirror','0')=='1')
+        flip=QCheckBox('Flip vertically'); flip.setChecked(f.get(orientation+'flip','1' if tag else '0')=='1')
+        box.addLayout(row(mirror,flip))
         info=label(self.vision_info.text(),'muted'); info.setWordWrap(True); box.addWidget(info)
         def apply():
             for index,(key,control) in enumerate(controls): self.link.command(f'{key} {control.value()}',transition=index==0)
             if ids: self.link.command('tagmap '+' '.join(str(c.value()) for c in ids),transition=False)
             if mirror is not None:
-                self.link.command(f'tagmirror {int(mirror.isChecked())}',transition=False)
-                self.link.command(f'tagflip {int(flip.isChecked())}',transition=False)
+                self.link.command(f'{orientation}mirror {int(mirror.isChecked())}',transition=False)
+                self.link.command(f'{orientation}flip {int(flip.isChecked())}',transition=False)
             self.link.command('save',transition=False); d.accept()
         box.addWidget(button('Apply + save',apply,'primary')); d.open()
 
@@ -1022,6 +1058,37 @@ class Flapper(QWidget):
         box.addWidget(button('Send',lambda:self.link.command(command.text())))
         info = label(' '.join(f'{k}={v}' for k,v in self.telemetry.fields.items()),'muted'); info.setWordWrap(True); box.addWidget(info)
         d.open()
+
+    def updates_dialog(self):
+        d,box=self.dialog('Updates')
+        status=label('Checking…'); box.addWidget(status)
+        rows=[]
+        for _ in range(6):
+            name=label(''); value=label(''); box.addLayout(row(name,value)); rows.append((name,value))
+        page=[0]; entries=[]
+        def render():
+            for index,(name,value) in enumerate(rows):
+                offset=page[0]*6+index
+                entry=entries[offset] if offset<len(entries) else ('','')
+                name.setText(entry[0]); value.setText(entry[1])
+            previous.setEnabled(page[0]>0); following.setEnabled((page[0]+1)*6<len(entries))
+        def move(delta): page[0]+=delta; render()
+        previous=button('Previous',lambda:move(-1)); following=button('Next',lambda:move(1))
+        box.addLayout(row(previous,following)); previous.setEnabled(False); following.setEnabled(False)
+        def done(result,error):
+            if d.closed: return
+            retry.setEnabled(True)
+            if error: status.setText('Check failed · try again'); return
+            status.setText(result['heading'])
+            entries[:]=[('Deck app',result['app'])]+[(name,value) for name,identity,value in result['devices']]
+            page[0]=0; render()
+        def run():
+            retry.setEnabled(False); status.setText('Checking…')
+            addresses={str(a['id']):dict(self.beacon_addresses.get(str(a['id']),{})) for a in self.layout_data['beacons']}
+            endpoint=self.link.endpoint
+            self.task(lambda:check_updates(endpoint,addresses),done)
+        retry=button('Check again',run); box.addWidget(retry)
+        d.open(); run()
 
     def update_app(self):
         if self.updating: return

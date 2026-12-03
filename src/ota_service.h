@@ -86,5 +86,8 @@ static void loop() {
   if (rebootAt && int32_t(millis()-rebootAt)>=0) ESP.restart();
   if (int32_t(millis()-until)>=0) stop();
 }
-static String status() { return String(" ota=1 target=")+TARGET+" "+marker(); }
+#ifndef FLAPPER_FW_VERSION
+#define FLAPPER_FW_VERSION "unknown"
+#endif
+static String status() { return String(" ota=1 target=")+TARGET+" fw="+FLAPPER_FW_VERSION+" "+marker(); }
 }

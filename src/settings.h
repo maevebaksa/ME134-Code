@@ -18,6 +18,7 @@ struct Tune {
 // Yellow-square tracking (track mode). The tail frequency falls linearly from fmax (square just visible,
 // minPct of the view) to fmin (square almost at stopPct), and the tail stops completely at stopPct.
 struct VisionCfg {
+  bool hmirror = false, vflip = false;
   float hueMin = 28, hueMax = 78, saturation = .35f, value = .25f;
   float    fmax     = 8.0f;    // Hz when the square is small / far (area <= minPct)
   float    fmin     = 0.8f;    // Hz once the square reaches slowPct

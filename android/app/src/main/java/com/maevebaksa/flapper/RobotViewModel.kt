@@ -190,6 +190,23 @@ class RobotViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun setCameraOrientation(mirror: Boolean, flip: Boolean) {
+        if (busy || ip.isBlank()) return
+        val mode = when (robotState) { "tag" -> "tag"; "track" -> "yellow"; else -> return }
+        val destination=ip; val destinationPort=portNum
+        viewModelScope.launch {
+            busy=true
+            try {
+                for (cmd in listOf("${mode}mirror ${if (mirror) 1 else 0}", "${mode}flip ${if (flip) 1 else 0}", "save")) {
+                    val reply=client.send(destination,destinationPort,cmd,2500)
+                    handleReply(reply)
+                    if (reply?.startsWith("ok")!=true) return@launch
+                }
+                refresh(silent=true)
+            } finally { busy=false }
+        }
+    }
+
     fun commitBias() {
         holdSync()
         val v = bias.roundToInt()

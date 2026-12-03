@@ -409,11 +409,30 @@ adjusted for display; the detector still receives the original grayscale data.
 Each AprilTag startup also runs a synthetic tag36h11 decoder self-test and records
 its result. The test does not command the motor.
 
-AprilTag **Detection → Mirror / Flip vertically** controls the sensor axes
-independently. The XIAO defaults are horizontal mirror off and vertical flip on,
+Yellow and AprilTag **Detection → Mirror / Flip vertically** control the sensor axes
+independently, with separate saved settings for each mode. Android has the same
+two controls in the active camera mode, and the fish camera web page has them too.
+Yellow defaults to both off; AprilTag defaults to horizontal mirror off and vertical flip on,
 matching the milestone reference. Tying both axes to the old vertical-flip setting
 mirrored this camera's tag codes: a captured frame decoded as ID 3 only after
 horizontal correction. Saved `tagmirror` and `tagflip` settings now report in status.
+
+**Settings → Check for updates** compares the Deck checkout and each configured
+device with GitHub `main`. It checks without installing or stopping the fish.
+Use **Update app** first, then the existing fish/beacon firmware update buttons,
+and check again. Run **Beacons → Find** if an address is missing. Unreachable or
+sleeping devices are never reported as synchronized. Older firmware reports
+“Version unknown” until updated; the new firmware reports a fingerprint of its
+public source files, excluding Wi-Fi credentials. Documentation-only changes do
+not require reflashing. The check compares firmware sources, not saved trim,
+camera settings, or Wi-Fi credentials.
+
+The fish OTA updater recognizes the firmware's `flapper-target` marker separately
+from the homing `target` beacon ID. A false “one USB flash required” message on
+an already OTA-capable fish is fixed by updating the Deck app alone.
+
+Top navigation and Stop remain accessible over in-place panels. Selecting a tab
+closes the panel, and buttons handle touch directly as well as mouse input.
 
 AprilTag preview encoding is capped at five frames per second and releases the
 camera buffer before JPEG encoding. Detection remains VGA; hardware logs are

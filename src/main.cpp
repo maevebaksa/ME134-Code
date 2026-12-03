@@ -229,7 +229,7 @@ static String camCmd(const String &c) {
   if (w == "yellow" || w == "track") { postInternal(3, 1); return "switching to yellow tracking; reloading..."; }
   if (w == "tag") { postInternal(3, 2); return "switching to AprilTag; reloading..."; }
   static const char *ok[] = {"fmax", "fmin", "stoparea", "slowarea", "min", "tagsize", "calibtag", "tagmap",
-                             "tagturn", "taghold", "tagdecimate", "tagflip", "tagmirror", "intrinsics", "save", "status"};
+                             "tagturn", "taghold", "tagdecimate", "tagflip", "tagmirror", "yellowflip", "yellowmirror", "intrinsics", "save", "status"};
   for (const char *p : ok)
     if (c.startsWith(p)) return handle(c);
   return "n/a";
@@ -365,6 +365,7 @@ static String statusLine() {
     s += t;
     s += " min="+String(cfg.vision.minPct)+" slow="+String(cfg.vision.slowPct)+" stop="+String(cfg.vision.stopPct)+" fmin="+String(cfg.vision.fmin)+" fmax="+String(cfg.vision.fmax);
     s += " hue_min="+String(cfg.vision.hueMin)+" hue_max="+String(cfg.vision.hueMax)+" saturation="+String(cfg.vision.saturation)+" value="+String(cfg.vision.value);
+    s += " yellowmirror="+String(cfg.vision.hmirror)+" yellowflip="+String(cfg.vision.vflip);
   } else if (state == ST_TAG) {
     Tags::Info i = Tags::info();
     static const char *const act[] = {"stop", "flap", "left", "right"};
@@ -534,6 +535,11 @@ static String handle(String s) {
       return "err yellowcolor hueMin hueMax saturation value";
     cfg.vision.hueMin=lo; cfg.vision.hueMax=hi; cfg.vision.saturation=sat; cfg.vision.value=val;
     Vision::setParams(cfg.vision); return "ok yellow color";
+  }
+  if (cmd=="yellowmirror" || cmd=="yellowflip") {
+    if (arg!="0" && arg!="1") return "err orientation 0|1";
+    if (cmd=="yellowmirror") cfg.vision.hmirror=arg=="1"; else cfg.vision.vflip=arg=="1";
+    Vision::setParams(cfg.vision); return "ok "+cmd+" "+arg;
   }
   // --- yellow square size and speed limits ---
   if (cmd == "selftest") {                                    // run the square detector on synthetic images

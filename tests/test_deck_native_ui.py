@@ -62,6 +62,39 @@ class NativeUITests(unittest.TestCase):
         self.assertEqual(w.trim.value(),1)
         QTest.mouseClick(w.nav[0],Qt.LeftButton); self.assertEqual(w.page,0)
 
+    def test_touch_navigation_above_open_panel(self):
+        from PySide6.QtGui import QInputDevice
+        w=self.w; w.pool_dialog(); self.app.processEvents()
+        position=w.nav[1].rect().center()
+        self.assertIs(w.childAt(w.nav[1].mapTo(w,position)),w.nav[1])
+        self.app.setAttribute(Qt.AA_SynthesizeMouseForUnhandledTouchEvents,False)
+        try:
+            device=QTest.createTouchDevice(QInputDevice.DeviceType.TouchScreen)
+            QTest.touchEvent(w.nav[1],device).press(0,position,w.nav[1]).commit()
+            QTest.touchEvent(w.nav[1],device).release(0,position,w.nav[1]).commit()
+            self.app.processEvents()
+            self.assertEqual(w.page,1); self.assertEqual(w.overlays,[])
+        finally: self.app.setAttribute(Qt.AA_SynthesizeMouseForUnhandledTouchEvents,True)
+
+    def test_update_check_panel_fits_and_includes_all_beacons(self):
+        w=self.w; pending=[]; w.task=lambda run,done:pending.append((run,done))
+        w.updates_dialog(); self.app.processEvents()
+        result={'heading':'GitHub abc123','app':'Up to date','devices':[('Fish',None,'Update available')]+[(f'Beacon {i}',i,'Unreachable / asleep') for i in range(1,6)]}
+        pending[0][1](result,''); self.app.processEvents()
+        panel=w.overlays[-1]
+        self.assertTrue(w.rect().contains(panel.panel.geometry()))
+        from PySide6.QtWidgets import QPushButton,QLabel
+        next(b for b in panel.findChildren(QPushButton) if b.text()=='Next').click()
+        self.assertIn('Beacon 5',[v.text() for v in panel.findChildren(QLabel)])
+
+    def test_touch_hold_releases_outside_button(self):
+        from PySide6.QtGui import QInputDevice
+        w=self.w; device=QTest.createTouchDevice(QInputDevice.DeviceType.TouchScreen)
+        QTest.touchEvent(w.swim,device).press(0,w.swim.rect().center(),w.swim).commit()
+        self.app.processEvents(); self.assertTrue(w.swim_held)
+        QTest.touchEvent(w.swim,device).release(0,QPoint(-10,-10),w.swim).commit()
+        self.app.processEvents(); self.assertFalse(w.swim_held)
+
     def test_app_update_without_fish_or_with_stale_connection(self):
         from unittest.mock import Mock
         w=self.w; w.perform_update=Mock(); w.connected=False
@@ -167,6 +200,9 @@ class NativeUITests(unittest.TestCase):
             if prefix=='tagmap ':
                 self.assertIn('tagmirror 0',w.link.calls)
                 self.assertIn('tagflip 1',w.link.calls)
+            if prefix=='min ':
+                self.assertIn('yellowmirror 0',w.link.calls)
+                self.assertIn('yellowflip 0',w.link.calls)
 
     def test_turn_without_forward_and_steering_mode(self):
         w=self.w; w.tick(); w.gamepad.state=(1.,0.,set(),True); w.tick()

@@ -182,6 +182,13 @@ private fun ModeCard(vm: RobotViewModel) {
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         if (camera && vm.ip.isNotBlank()) {
+            val prefix=if (st=="tag") "tag" else "yellow"
+            val mirror=vm.status[prefix+"mirror"]=="1"
+            val flip=(vm.status[prefix+"flip"] ?: if (st=="tag") "1" else "0")=="1"
+            Row(horizontalArrangement=Arrangement.spacedBy(8.dp),modifier=Modifier.fillMaxWidth()) {
+                FilterChip(selected=mirror,enabled=!vm.busy,onClick={vm.setCameraOrientation(!mirror,flip)},label={Text("Mirror")},modifier=Modifier.weight(1f))
+                FilterChip(selected=flip,enabled=!vm.busy,onClick={vm.setCameraOrientation(mirror,!flip)},label={Text("Flip vertically")},modifier=Modifier.weight(1f))
+            }
             Button(
                 onClick = { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("http://${vm.ip}/"))) },
                 modifier = Modifier.fillMaxWidth()

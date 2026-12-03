@@ -10,6 +10,14 @@ from deck_native_core import boost_beacon, set_beacon_power
 
 
 class FirmwareTests(unittest.TestCase):
+    def test_fish_board_target_survives_homing_target(self):
+        status='state=standby ota=1 target=fish-xiao-s3 flapper-target=fish-xiao-s3 control=manual target=1'
+        self.assertEqual(fw.fields(status)['target'],'fish-xiao-s3')
+        with patch.object(fw,'exchange',side_effect=[status,'not stopped']), patch.object(fw.subprocess,'Popen') as process:
+            with self.assertRaisesRegex(ValueError,'confirm stop'):
+                fw.install_firmware('192.168.8.172',4210,None,'',lambda _:None,threading.Event())
+            process.assert_not_called()
+
     def test_progress_shows_elapsed_step_and_output_silence(self):
         self.assertEqual(fw.build_progress('Building firmware',65,2,'Compiling main.cpp'),
                          'Building firmware 1:05 · Compiling main.cpp')

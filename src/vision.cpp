@@ -128,6 +128,8 @@ small{color:#9aa7b3}button{font:inherit;padding:10px 12px;margin:4px 4px 4px 0;b
 <div class=card><b>Control mode</b><br>
 <button class=g onclick="m('udp')">UDP sender (camera off)</button><button>Yellow square</button><button class=g onclick="m('tag')">AprilTag</button></div>
 <div class=vid><img id=v alt="video"><canvas id=cv></canvas></div>
+<div class=card><label><input id=mirror type=checkbox onchange="c('yellowmirror '+Number(this.checked))">Mirror</label>
+<label><input id=flip type=checkbox onchange="c('yellowflip '+Number(this.checked))">Flip vertically</label><button onclick="c('save')">Save</button></div>
 <div class=card><div class=big id=st>...</div>
 <div class=bar><div class=fill id=f></div><div class=mark id=mk></div></div>
 <small id=info></small><br><small id=out></small></div>
@@ -145,6 +147,7 @@ async function waitReload(key){$('out').textContent='switching... this page relo
   await new Promise(r=>setTimeout(r,700))}$('out').textContent='robot did not come back - check it is powered and on Wi-Fi'}
 const NAME={0:'NO YELLOW',1:'SQUARE - TRACKING',3:'TOO CLOSE - TAIL STOPPED',4:'YELLOW, BUT NOT A SQUARE'};
 async function tick(){try{const s=await (await fetch('/status',{cache:'no-store'})).json();
+ $('mirror').checked=!!s.mirror;$('flip').checked=!!s.flip;
  $('st').textContent=NAME[s.status]||'?';
  $('f').style.width=Math.min(100,s.area)+'%';$('mk').style.left=s.stop+'%';
  $('info').textContent='square '+s.area.toFixed(1)+'% of view  |  tail '+s.hz.toFixed(1)+' Hz  |  '+s.fps.toFixed(0)+' fps  |  video '+(Date.now()-last<1500?'live':'reconnecting')
@@ -160,9 +163,9 @@ size_t statusJson(char *b, size_t n) {
   portEXIT_CRITICAL(&infoMux);
   return snprintf(b, n,
            "{\"status\":%u,\"area\":%.1f,\"yellow\":%.1f,\"hz\":%.2f,\"fps\":%.1f,\"stop\":%.1f,\"min\":%.1f,\"slow\":%.1f,"
-           "\"fmax\":%.1f,\"fmin\":%.1f,\"box\":[%d,%d,%d,%d]}",
+           "\"fmax\":%.1f,\"fmin\":%.1f,\"mirror\":%u,\"flip\":%u,\"box\":[%d,%d,%d,%d]}",
            snapshot.status, snapshot.areaPct, snapshot.yellowPct, snapshot.hz, snapshot.fps, p.stopPct, p.minPct, p.slowPct, p.fmax, p.fmin,
-           snapshot.box[0], snapshot.box[1], snapshot.box[2], snapshot.box[3]);
+           (unsigned)p.hmirror,(unsigned)p.vflip,snapshot.box[0], snapshot.box[1], snapshot.box[2], snapshot.box[3]);
 }
 
 }  // namespace
@@ -209,6 +212,7 @@ bool Vision::begin(const VisionCfg &cfg, TargetCb cb, CamServer::CmdFn cmd) {
   // Stock automatic settings (auto exposure, gain and white balance) give the normal, clean picture.
   // Detection handles tint and brightness itself; nothing here fights the sensor.
   sensor_t *s = esp_camera_sensor_get();
+  s->set_hmirror(s,cfg.hmirror ? 1 : 0); s->set_vflip(s,cfg.vflip ? 1 : 0);
   s->set_whitebal(s, 1);
   s->set_awb_gain(s, 1);
   s->set_wb_mode(s, 0);
@@ -246,7 +250,12 @@ void Vision::end() {
 }
 
 bool Vision::active() { return running; }
-void Vision::setParams(const VisionCfg &cfg) { portENTER_CRITICAL(&infoMux); P = cfg; portEXIT_CRITICAL(&infoMux); }
+void Vision::setParams(const VisionCfg &cfg) {
+  portENTER_CRITICAL(&infoMux); bool orientation=P.hmirror!=cfg.hmirror || P.vflip!=cfg.vflip; P = cfg; portEXIT_CRITICAL(&infoMux);
+  if (running && orientation) { sensor_t *s=esp_camera_sensor_get(); if (s) {
+    s->set_hmirror(s,cfg.hmirror ? 1 : 0); s->set_vflip(s,cfg.vflip ? 1 : 0);
+  } }
+}
 Vision::Info Vision::info() { portENTER_CRITICAL(&infoMux); auto i = inf; portEXIT_CRITICAL(&infoMux); return i; }
 
 // ---------------------------------------------------------------- self test (no camera needed)

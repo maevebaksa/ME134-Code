@@ -271,6 +271,8 @@ input[type=text]{font:inherit;padding:9px;border-radius:10px;border:1px solid #3
 <div class=card><b>Control mode</b><br>
 <button class=g onclick="m('udp')">UDP sender (camera off)</button><button class=g onclick="m('yellow')">Yellow square</button><button>AprilTag</button></div>
 <div class=vid><img id=v alt="video"><canvas id=cv></canvas></div>
+<div class=card><label><input id=mirror type=checkbox onchange="c('tagmirror '+Number(this.checked))">Mirror</label>
+<label><input id=flip type=checkbox onchange="c('tagflip '+Number(this.checked))">Flip vertically</label><button onclick="c('save')">Save</button></div>
 <div class=card><div class=big id=st>...</div><small id=info></small>
 <table id=tb><tr><th>ID<th>dist m<th>x m<th>y m<th>z m<th>yaw<th>pitch<th>roll</table></div>
 <div class=card><b>Tune</b><br><small>Tag IDs: 1 flap, 2 right, 3 left, 4 stop (change with <code>tagmap 1 2 3 4</code>).
@@ -299,6 +301,7 @@ function draw(s){cv.width=v.clientWidth;cv.height=v.clientHeight;const k=cv.widt
   t.c.forEach((p,i)=>i?cx.lineTo(p[0]*k,p[1]*k):cx.moveTo(p[0]*k,p[1]*k));cx.closePath();cx.stroke();
   cx.fillText('ID '+t.id+'  '+t.d.toFixed(2)+' m',t.c[0][0]*k,t.c[0][1]*k-8);}}
 async function tick(){try{const s=await (await fetch('/status')).json();
+ $('mirror').checked=!!s.mirror;$('flip').checked=!!s.flip;
  $('st').textContent=(s.tags.length?'TAG '+s.tags.map(t=>t.id).join(', '):'no tag')+'  →  '+ACT[s.action];
  $('info').textContent='detect '+s.ms+' ms  |  '+s.fps.toFixed(1)+' det/s  |  tag '+(s.size*100).toFixed(2)+' cm  |  fx '+s.fx.toFixed(0)+'  |  video '+(Date.now()-last<2500?'live':'reconnecting');
  $('tb').innerHTML='<tr><th>ID<th>dist m<th>x m<th>y m<th>z m<th>yaw<th>pitch<th>roll</tr>'+s.tags.map(t=>'<tr><td>'+t.id+'<td>'+t.d.toFixed(2)+'<td>'+t.x.toFixed(2)+'<td>'+t.y.toFixed(2)+'<td>'+t.z.toFixed(2)+'<td>'+t.yaw.toFixed(0)+'<td>'+t.pitch.toFixed(0)+'<td>'+t.roll.toFixed(0)).join('');
@@ -310,8 +313,8 @@ size_t statusJson(char *b, size_t n) {
   portENTER_CRITICAL(&cfgMux);
   TagCfg c = C;
   portEXIT_CRITICAL(&cfgMux);
-  int len = snprintf(b, n, "{\"action\":%d,\"ms\":%u,\"fps\":%.1f,\"size\":%.4f,\"fx\":%.1f,\"cam\":\"auto exposure\",\"tags\":[",
-                     i.action, (unsigned)i.detectMs, i.fps, c.size, c.fx);
+  int len = snprintf(b, n, "{\"action\":%d,\"ms\":%u,\"fps\":%.1f,\"size\":%.4f,\"fx\":%.1f,\"mirror\":%u,\"flip\":%u,\"cam\":\"auto exposure\",\"tags\":[",
+                     i.action, (unsigned)i.detectMs, i.fps, c.size, c.fx,(unsigned)c.hmirror,(unsigned)c.vflip);
   for (int k = 0; k < i.n && len < (int)n - 330; k++) {
     const Tags::Tag &t = i.tag[k];
     len += snprintf(b + len, n - len,

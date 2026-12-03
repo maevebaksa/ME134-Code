@@ -57,6 +57,7 @@ void settingsLoad(Config &c) {
   c.tune.reverse = p.getBool("reverse", false);
   tuneSanitize(c.tune);
   c.vision.fmax     = p.getFloat("vfmax", c.vision.fmax);
+  c.vision.hmirror = p.getBool("vmirror",false); c.vision.vflip = p.getBool("vflip",false);
   c.vision.hueMin = p.getFloat("vhmin",28); c.vision.hueMax = p.getFloat("vhmax",78);
   c.vision.saturation = p.getFloat("vsat",.35f); c.vision.value = p.getFloat("vval",.25f);
   c.vision.fmin     = p.getFloat("vfmin", c.vision.fmin);
@@ -117,6 +118,7 @@ void settingsSave(const Config &c) {
   p.putChar("trim", c.tune.trim);
   p.putBool("reverse", c.tune.reverse);
   p.putFloat("vfmax", c.vision.fmax);
+  p.putBool("vmirror",c.vision.hmirror); p.putBool("vflip",c.vision.vflip);
   p.putFloat("vhmin",c.vision.hueMin); p.putFloat("vhmax",c.vision.hueMax);
   p.putFloat("vsat",c.vision.saturation); p.putFloat("vval",c.vision.value);
   p.putFloat("vfmin", c.vision.fmin);
