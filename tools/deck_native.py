@@ -17,7 +17,7 @@ from PySide6.QtCore import Qt, QTimer, Signal, QObject, QPointF, QRectF, QEvent
 from PySide6.QtGui import QColor, QPainter, QPen, QPixmap, QKeyEvent, QFontDatabase, QMouseEvent
 from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QStackedWidget, QSlider, QLineEdit, QSpinBox, QDoubleSpinBox,
-    QCheckBox, QProgressBar, QFrame)
+    QCheckBox, QProgressBar, QFrame, QScrollArea)
 
 from deck_native_core import DriveIntent, RobotLink, Telemetry, resize_beacons, write_json, boost_beacon
 from deck_native_core import BEACON_POWER_LEVELS, beacon_status, set_beacon_power
@@ -135,14 +135,33 @@ class InlinePanel(QFrame):
     def __init__(self, owner, title):
         super().__init__(owner)
         self.owner = owner; self.setObjectName('overlay'); self.hide()
-        self.panel, self.content = card()
+        self.panel, shell = card()
         self.panel.setMinimumWidth(560); self.panel.setMaximumWidth(820)
-        container = QVBoxLayout(self); container.setContentsMargins(40,24,40,24)
-        container.addStretch()
+        self.container = QVBoxLayout(self); self.container.setContentsMargins(40,24,40,24)
+        self.container.addStretch()
         middle = QHBoxLayout(); middle.addStretch(); middle.addWidget(self.panel); middle.addStretch()
-        container.addLayout(middle); container.addStretch()
-        self.content.addLayout(row(label(title,'heading'),button('Close',self.reject)))
+        self.container.addLayout(middle); self.container.addStretch()
+        shell.addLayout(row(label(title,'heading'),button('Close',self.reject)))
+        self.scroll=QScrollArea(); self.scroll.setWidgetResizable(True); self.scroll.setFrameShape(QFrame.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        body=QWidget(); body.setObjectName('transparent')
+        self.content=QVBoxLayout(body); self.content.setContentsMargins(0,0,0,0); self.content.setSpacing(12)
+        self.scroll.setWidget(body); shell.addWidget(self.scroll)
         self.result = 0; self.previous = None; self.closed = False
+
+    def fit_below_navigation(self):
+        if not hasattr(self,'scroll'): return
+        top=max(control.mapTo(self.owner,control.rect().bottomLeft()).y()
+                for control in self.owner.nav+[self.owner.stop_button])+12
+        available=max(100,self.owner.height()-top-16)
+        self.container.setContentsMargins(24,top,24,16)
+        # Keep the title/Close outside the scroll area. Tall content gets a
+        # bounded viewport instead of extending behind the raised navigation.
+        self.panel.setMaximumHeight(available)
+        self.scroll.setFixedHeight(max(40,min(self.content.sizeHint().height(),available-116)))
+
+    def resizeEvent(self,event):
+        super().resizeEvent(event); self.fit_below_navigation()
 
     def open(self):
         self.previous = QApplication.focusWidget()
@@ -150,6 +169,7 @@ class InlinePanel(QFrame):
         self.owner.intent.reset(); self.owner.swim_held = False
         self.owner.overlays.append(self)
         self.setGeometry(self.owner.rect()); self.show(); self.raise_()
+        self.fit_below_navigation()
         for control in self.owner.nav+[self.owner.stop_button]: control.raise_()
         controls = self.panel.findChildren(QPushButton)
         if controls: controls[0].setFocus()
