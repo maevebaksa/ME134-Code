@@ -409,6 +409,12 @@ adjusted for display; the detector still receives the original grayscale data.
 Each AprilTag startup also runs a synthetic tag36h11 decoder self-test and records
 its result. The test does not command the motor.
 
+AprilTag **Detection → Mirror / Flip vertically** controls the sensor axes
+independently. The XIAO defaults are horizontal mirror off and vertical flip on,
+matching the milestone reference. Tying both axes to the old vertical-flip setting
+mirrored this camera's tag codes: a captured frame decoded as ID 3 only after
+horizontal correction. Saved `tagmirror` and `tagflip` settings now report in status.
+
 AprilTag preview encoding is capped at five frames per second and releases the
 camera buffer before JPEG encoding. Detection remains VGA; hardware logs are
 needed to establish the cause of any remaining disconnects.

@@ -164,6 +164,9 @@ class NativeUITests(unittest.TestCase):
             apply.click()
             self.assertTrue(any(c.startswith(prefix) for c in w.link.calls))
             self.assertEqual(w.link.calls[-1],'save')
+            if prefix=='tagmap ':
+                self.assertIn('tagmirror 0',w.link.calls)
+                self.assertIn('tagflip 1',w.link.calls)
 
     def test_turn_without_forward_and_steering_mode(self):
         w=self.w; w.tick(); w.gamepad.state=(1.,0.,set(),True); w.tick()

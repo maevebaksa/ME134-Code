@@ -229,7 +229,7 @@ static String camCmd(const String &c) {
   if (w == "yellow" || w == "track") { postInternal(3, 1); return "switching to yellow tracking; reloading..."; }
   if (w == "tag") { postInternal(3, 2); return "switching to AprilTag; reloading..."; }
   static const char *ok[] = {"fmax", "fmin", "stoparea", "slowarea", "min", "tagsize", "calibtag", "tagmap",
-                             "tagturn", "taghold", "tagdecimate", "tagflip", "intrinsics", "save", "status"};
+                             "tagturn", "taghold", "tagdecimate", "tagflip", "tagmirror", "intrinsics", "save", "status"};
   for (const char *p : ok)
     if (c.startsWith(p)) return handle(c);
   return "n/a";
@@ -377,6 +377,7 @@ static String statusLine() {
     }
     s += " tagsize="+String(cfg.tag.size*100)+" taghold="+String(cfg.tag.holdMs)+" tagdecimate="+String(cfg.tag.decimate)+" tagturn="+String(cfg.tag.turnBias);
     s += " tagmap="+String(cfg.tag.idFlap)+","+String(cfg.tag.idRight)+","+String(cfg.tag.idLeft)+","+String(cfg.tag.idStop);
+    s += " tagmirror="+String(cfg.tag.hmirror)+" tagflip="+String(cfg.tag.vflip);
   }
   if (camMode(state)) s += " cam_lock="+String(cfg.camera.locked)+" cam_exp="+String(cfg.camera.exposure)+" cam_gain="+String(cfg.camera.gain)+" cam_bright="+String(cfg.camera.brightness)+" cam_wb="+String(cfg.camera.whiteBalance);
   return s;
@@ -522,6 +523,10 @@ static String handle(String s) {
   if (cmd == "taghold")     { cfg.tag.holdMs = (int)v; tagSanitize(cfg.tag); Tags::setParams(cfg.tag); return "ok hold " + String(cfg.tag.holdMs) + " ms"; }
   if (cmd == "tagdecimate") { cfg.tag.decimate = v; tagSanitize(cfg.tag); Tags::setParams(cfg.tag); return "ok decimate " + String(cfg.tag.decimate, 1); }
   if (cmd == "tagflip")     { cfg.tag.vflip = v != 0; Tags::setParams(cfg.tag); return String("ok vflip ") + (cfg.tag.vflip ? "on" : "off"); }
+  if (cmd == "tagmirror") {
+    if (arg!="0" && arg!="1") return "err tagmirror 0|1";
+    cfg.tag.hmirror=arg=="1"; Tags::setParams(cfg.tag); return "ok horizontal mirror "+arg;
+  }
   if (cmd == "yellowcolor") {
     float lo,hi,sat,val; char extra;
     if (sscanf(arg.c_str(),"%f %f %f %f %c",&lo,&hi,&sat,&val,&extra)!=4 ||

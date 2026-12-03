@@ -38,6 +38,7 @@ struct TagCfg {
   uint16_t holdMs = 2500;    // keep the last action this long after the tag is lost, then stop
   float   decimate = 2.0f;   // 2 = good range, 4 = about twice as fast but misses small/far tags
   bool    vflip = true;      // the milestone sketch flips the image vertically for the XIAO mount
+  bool    hmirror = false;   // independent of mount rotation; mirrored tag codes cannot decode
 };
 
 struct CameraCfg {

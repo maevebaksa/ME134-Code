@@ -81,6 +81,7 @@ void settingsLoad(Config &c) {
   c.tag.holdMs   = p.getUShort("thold", c.tag.holdMs);
   c.tag.decimate = p.getFloat("tdec", c.tag.decimate);
   c.tag.vflip    = p.getBool("tflip", c.tag.vflip);
+  c.tag.hmirror  = p.getBool("tmirror",false);
   tagSanitize(c.tag);
   c.bootState    = p.getUChar("boot", c.bootState);
   p.end();
@@ -135,6 +136,7 @@ void settingsSave(const Config &c) {
   p.putUShort("thold", c.tag.holdMs);
   p.putFloat("tdec", c.tag.decimate);
   p.putBool("tflip", c.tag.vflip);
+  p.putBool("tmirror", c.tag.hmirror);
   p.putUChar("boot", c.bootState);
   p.end();
 }

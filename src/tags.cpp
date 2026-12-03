@@ -325,7 +325,7 @@ size_t statusJson(char *b, size_t n) {
 }
 
 void applySensor(sensor_t *s, const TagCfg &c) {
-  s->set_hmirror(s, c.vflip ? 1 : 0);        // flip BOTH axes for a 180-degree rotation, never reflect tag codes
+  s->set_hmirror(s, c.hmirror ? 1 : 0);
   s->set_vflip(s, c.vflip ? 1 : 0);
   s->set_brightness(s, 0);
   s->set_contrast(s, 1);                      // slightly more contrast helps
@@ -430,7 +430,7 @@ void Tags::setParams(const TagCfg &cfg) {
   C = cfg;
   portEXIT_CRITICAL(&cfgMux);
   if (running) { sensor_t *s = esp_camera_sensor_get(); if (s) {
-    s->set_hmirror(s,C.vflip ? 1 : 0); s->set_vflip(s,C.vflip ? 1 : 0);
+    s->set_hmirror(s,C.hmirror ? 1 : 0); s->set_vflip(s,C.vflip ? 1 : 0);
   } }
 }
 

@@ -851,17 +851,23 @@ class Flapper(QWidget):
             if len(pending)==4: box.addLayout(row(*pending)); pending=[]
         if pending: box.addLayout(row(*pending))
         if not tag: box.addWidget(button('Color thresholds',self.yellow_color_dialog))
-        ids=[]
+        ids=[]; mirror=None; flip=None
         if tag:
             mapping=f.get('tagmap','1,2,3,4').split(',')
             for index,title in enumerate(['Forward','Right','Left','Stop']):
                 ids.append(number(int(mapping[index]),-1,586))
             box.addLayout(row(*[label(t) for t in ['Forward','Right','Left','Stop']]))
             box.addLayout(row(*ids))
+            mirror=QCheckBox('Mirror'); mirror.setChecked(f.get('tagmirror','0')=='1')
+            flip=QCheckBox('Flip vertically'); flip.setChecked(f.get('tagflip','1')=='1')
+            box.addLayout(row(mirror,flip))
         info=label(self.vision_info.text(),'muted'); info.setWordWrap(True); box.addWidget(info)
         def apply():
             for index,(key,control) in enumerate(controls): self.link.command(f'{key} {control.value()}',transition=index==0)
             if ids: self.link.command('tagmap '+' '.join(str(c.value()) for c in ids),transition=False)
+            if mirror is not None:
+                self.link.command(f'tagmirror {int(mirror.isChecked())}',transition=False)
+                self.link.command(f'tagflip {int(flip.isChecked())}',transition=False)
             self.link.command('save',transition=False); d.accept()
         box.addWidget(button('Apply + save',apply,'primary')); d.open()
 
