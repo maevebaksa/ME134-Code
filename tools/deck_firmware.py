@@ -13,6 +13,21 @@ TARGETS = {'fish-xiao-s3':('xiao_esp32s3',9), 'beacon-wroom32e':('esp32_wroom32e
            'beacon-c6':('xiao_esp32c6_beacon',13)}
 
 
+def build_environment():
+    env = {**os.environ, 'PYTHONUTF8':'1', 'PYTHONIOENCODING':'utf-8', 'PYTHONUNBUFFERED':'1'}
+    # Steam's overlay belongs to the controller, not pip, PlatformIO or compilers.
+    # Remove only its preload entries so child tools don't emit ELF-class warnings
+    # into the firmware log. Keep other preloads and the app's environment intact.
+    if 'LD_PRELOAD' in env:
+        libraries = re.split(r'[\s:]+', env['LD_PRELOAD'])
+        libraries = [p for p in libraries if p and p.rsplit('/', 1)[-1] != 'gameoverlayrenderer.so']
+        if libraries:
+            env['LD_PRELOAD'] = ':'.join(libraries)
+        else:
+            del env['LD_PRELOAD']
+    return env
+
+
 def build_progress(stage,elapsed,quiet,line):
     line=re.sub(r'\x1b\[[0-9;]*[A-Za-z]','',line).strip()
     clock=f'{int(elapsed)//60}:{int(elapsed)%60:02d}'
@@ -60,7 +75,7 @@ def install_firmware(ip,port,identity,mac,progress,cancel,repo=None):
             log.write('\n'+stage+'\n'); log.flush()
             start_offset=log.tell()
             process=subprocess.Popen(command,cwd=repo,stdout=log,stderr=subprocess.STDOUT,
-                                     env={**os.environ,'PYTHONUTF8':'1','PYTHONIOENCODING':'utf-8','PYTHONUNBUFFERED':'1'})
+                                     env=build_environment())
             started=time.monotonic(); last_output=started; last_report=0; line=''
             with (logs/'firmware.log').open('r',encoding='utf-8',errors='replace') as reader:
                 reader.seek(start_offset)

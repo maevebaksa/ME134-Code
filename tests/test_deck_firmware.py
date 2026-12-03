@@ -10,6 +10,20 @@ from deck_native_core import boost_beacon, set_beacon_power
 
 
 class FirmwareTests(unittest.TestCase):
+    def test_build_environment_removes_only_steam_overlay(self):
+        overlay32='/steam/ubuntu12_32/gameoverlayrenderer.so'
+        overlay64='/steam/ubuntu12_64/gameoverlayrenderer.so'
+        preload=f'{overlay32}:/lib/keep.so {overlay64}:/lib/gameoverlayrenderer.so.backup'
+        with patch.dict(fw.os.environ, {'LD_PRELOAD':preload}):
+            env=fw.build_environment()
+            self.assertEqual(env['LD_PRELOAD'],'/lib/keep.so:/lib/gameoverlayrenderer.so.backup')
+            self.assertEqual(fw.os.environ['LD_PRELOAD'],preload)
+            self.assertEqual(env['PYTHONUNBUFFERED'],'1')
+        with patch.dict(fw.os.environ, {'LD_PRELOAD':f'{overlay32} {overlay64}'}):
+            self.assertNotIn('LD_PRELOAD',fw.build_environment())
+        with patch.dict(fw.os.environ, {}, clear=True):
+            self.assertNotIn('LD_PRELOAD',fw.build_environment())
+
     def test_fish_board_target_survives_homing_target(self):
         status='state=standby ota=1 target=fish-xiao-s3 flapper-target=fish-xiao-s3 control=manual target=1'
         self.assertEqual(fw.fields(status)['target'],'fish-xiao-s3')
@@ -57,6 +71,7 @@ class FirmwareTests(unittest.TestCase):
                 response.status=200; response.read.return_value=b'ok updated'
                 result=fw.install_firmware('192.168.8.100',4211,3,'ABC',lambda _:None,threading.Event(),repo)
                 self.assertEqual(result,'Firmware updated')
+                self.assertEqual(process.call_args.kwargs['env'],fw.build_environment())
                 args=http.return_value.request.call_args.args
                 self.assertEqual(args[:2],('POST','/update'))
                 self.assertEqual(args[3]['X-Flapper-Token'],token)
