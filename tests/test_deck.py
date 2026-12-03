@@ -13,10 +13,30 @@ from urllib.error import HTTPError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from deck_server import Bridge, DEFAULT_LAYOUT, PositionTracker, capture_calibration, fit_calibration, estimate_position, exchange, parse_readings, validate_layout
-from deck_server import calibration_positions, fit_pool_calibration, capture_calibrations
+from deck_server import calibration_positions, fit_pool_calibration, capture_calibrations, capture_until_ready
 
 
 class PoolTests(unittest.TestCase):
+    def test_capture_retries_only_missing_and_unstable_beacons(self):
+        cancel=threading.Event(); calls=[]; progress=[]
+        sample={'rssi':-60,'spread':1,'count':12}
+        def capture(ip,port,ids,cancel,read,progress):
+            calls.append(ids); progress({i:12 for i in ids})
+            if len(calls)==1: return {1:sample},{2:'Signal is unstable',3:'Too few fresh samples'}
+            if len(calls)==2: return {3:sample},{2:'Signal is unstable'}
+            return {2:sample},{}
+        result,errors=capture_until_ready('',0,[1,2,3],cancel,progress=progress.append,capture=capture)
+        self.assertEqual(calls,[[1,2,3],[2,3],[2]])
+        self.assertEqual(set(result),{1,2,3}); self.assertFalse(errors)
+        self.assertIn('Attempt 3 · 2/3 ready',progress[-1]); self.assertIn('2: 12/8 unstable',progress[-1])
+
+    def test_retry_cancellation_rejects_late_success(self):
+        cancel=threading.Event()
+        def capture(*args,**kwargs):
+            cancel.set(); return {1:{'rssi':-60}},{}
+        with self.assertRaisesRegex(ValueError,'cancelled'):
+            capture_until_ready('',0,[1],cancel,capture=capture)
+
     def test_heights_default_validate_and_correct_xy(self):
         legacy=copy.deepcopy(DEFAULT_LAYOUT); legacy.pop('fish_z')
         for anchor in legacy['beacons']: anchor.pop('z')

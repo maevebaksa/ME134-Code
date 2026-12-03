@@ -32,6 +32,57 @@ class FakePad:
 
 
 class NativeUITests(unittest.TestCase):
+    def test_calibration_touch_cancel_retry_and_close(self):
+        from PySide6.QtGui import QInputDevice
+        from PySide6.QtWidgets import QLabel
+        w=self.w; w.mode='ble'; pending=[]; w.task=lambda run,done:pending.append((run,done))
+        w.pool_calibration_dialog(); panel=w.overlays[-1]; self.app.processEvents()
+        capture=next(b for b in panel.findChildren(QPushButton) if b.text()=='Capture all')
+        device=QTest.createTouchDevice(QInputDevice.DeviceType.TouchScreen)
+        def tap(widget):
+            position=widget.rect().center()
+            QTest.touchEvent(w,device).press(0,position,widget).commit()
+            QTest.touchEvent(w,device).release(0,position,widget).commit()
+            self.app.processEvents()
+        tap(capture); self.assertEqual(len(pending),1); self.assertEqual(capture.text(),'Cancel capture')
+        tap(capture); tap(capture); self.assertEqual(len(pending),1)
+        self.assertIn('Cancelling…',[v.text() for v in panel.findChildren(QLabel)])
+        run,done=pending.pop()
+        with self.assertRaisesRegex(ValueError,'cancelled'): run()
+        done(({1:{'rssi':-60}},{}),'')
+        self.assertEqual(capture.text(),'Capture all'); self.assertFalse(capture.isDown())
+        self.assertIn('Capture cancelled',[v.text() for v in panel.findChildren(QLabel)])
+        tap(capture); self.assertEqual(len(pending),1)
+        tap(next(b for b in panel.findChildren(QPushButton) if b.text()=='Close'))
+        self.assertFalse(w.overlays); self.assertFalse(w.calibrating)
+        run,done=pending.pop()
+        with self.assertRaisesRegex(ValueError,'cancelled'): run()
+        done(None,'Capture cancelled')
+        tap(w.nav[1]); self.assertEqual(w.page,1)
+
+    def test_touch_interrupted_by_disable_can_be_used_again(self):
+        from PySide6.QtGui import QInputDevice
+        w=self.w; device=QTest.createTouchDevice(QInputDevice.DeviceType.TouchScreen)
+        QTest.touchEvent(w,device).press(0,w.swim.rect().center(),w.swim).commit()
+        self.assertTrue(w.swim_held)
+        w.swim.setEnabled(False)
+        self.assertFalse(w.swim_held); self.assertIsNone(w.swim.touch_id)
+        QTest.touchEvent(w,device).release(0,w.swim.rect().center(),w.swim).commit()
+        w.swim.setEnabled(True)
+        QTest.touchEvent(w,device).press(0,w.swim.rect().center(),w.swim).commit()
+        self.assertTrue(w.swim_held)
+        QTest.touchEvent(w,device).release(0,w.swim.rect().center(),w.swim).commit()
+        self.assertFalse(w.swim_held)
+
+    def test_individual_capture_cancels_on_close(self):
+        w=self.w; w.mode='ble'; pending=[]; w.task=lambda run,done:pending.append((run,done))
+        w.calibration_dialog(1); panel=w.overlays[-1]
+        next(b for b in panel.findChildren(QPushButton) if b.text()=='Capture').click()
+        self.assertFalse(panel.findChild(QDoubleSpinBox).isEnabled())
+        panel.reject()
+        with self.assertRaisesRegex(ValueError,'cancelled'): pending[0][0]()
+        pending[0][1](None,'Capture cancelled')
+
     def test_selected_beacon_updates_run_in_parallel_and_report_failures(self):
         w=self.w; pending=[]; w.task=lambda run,done:pending.append((run,done))
         w.beacon_addresses={str(i):{'ip':f'192.168.8.{i}','mac':f'MAC{i}'} for i in (1,2,3)}

@@ -27,7 +27,7 @@ from deck_reverse_ble import reverse_readings, reverse_layout, homing_sample
 from fish_logs import collect as collect_fish_logs
 from deck_server import (DEFAULT_LAYOUT, PositionTracker, capture_calibration, discover,
                          exchange, fit_calibration, robot_address, update_controller, validate_layout,
-                         calibration_positions, capture_calibrations, fit_pool_calibration)
+                         calibration_positions, capture_calibrations, capture_until_ready, fit_pool_calibration)
 
 STYLE = '''
 * {font-family: "Segoe UI", "Noto Sans", sans-serif; font-size: 18px; color: #e0e3e8;}
@@ -83,6 +83,7 @@ class TouchButton(QPushButton):
                 if kind==QEvent.TouchCancel: pos=QPointF(-1,-1)
                 ending=kind in (QEvent.TouchEnd,QEvent.TouchCancel)
                 if ending:
+                    self.touch_id=None  # Clear before clicked handlers can hide/disable this widget.
                     # A cancelled touch may have no final move. Send that move
                     # so hold controls emit released even when ending outside.
                     move=QMouseEvent(QEvent.MouseMove,pos,QPointF(self.mapToGlobal(pos.toPoint())),Qt.NoButton,Qt.LeftButton,Qt.NoModifier)
@@ -94,7 +95,41 @@ class TouchButton(QPushButton):
                 QApplication.sendEvent(self,mouse)
                 if ending: self.touch_id=None
             event.accept(); return True
+        if kind in (QEvent.Hide, QEvent.EnabledChange) and self.touch_id is not None:
+            self.touch_id=None
+            held=self.isDown(); self.setDown(False)
+            if held: self.released.emit()
         return super().event(event)
+
+
+class CalibrationCapture:
+    """One cancellable worker per popup; all UI updates travel through the GUI queue."""
+    def __init__(self, owner, panel, capture, status, controls):
+        self.owner=owner; self.panel=panel; self.button=capture; self.status=status
+        self.controls=controls; self.idle_text=capture.text(); self.busy=False
+        self.cancel=threading.Event(); self.generation=0
+        panel.finished.connect(lambda _:self.cancel.set())
+
+    def start(self, work, done):
+        if self.busy:
+            self.cancel.set(); self.status.setText('Cancelling…')
+            return
+        self.busy=True; self.cancel=threading.Event(); cancel=self.cancel
+        self.generation+=1; generation=self.generation
+        self.button.setText('Cancel capture'); self.status.setText('Settling · Hold fish still…')
+        for control in self.controls: control.setEnabled(False)
+        def show(text, error):
+            if not self.panel.closed and self.busy and generation==self.generation and not cancel.is_set():
+                self.status.setText(text)
+        def progress(text): self.owner.events.result.emit(show,text,'')
+        def finished(result,error):
+            self.busy=False
+            if self.panel.closed: return
+            self.button.setText(self.idle_text)
+            for control in self.controls: control.setEnabled(True)
+            if cancel.is_set(): result,error=None,'Capture cancelled'
+            done(result,error)
+        self.owner.task(lambda:work(cancel,progress),finished)
 
 
 def button(text, callback=None, role=None):
@@ -150,6 +185,7 @@ class InlinePanel(QFrame):
         body=QWidget(); body.setObjectName('panelBody')
         self.content=QVBoxLayout(body); self.content.setContentsMargins(0,0,0,0); self.content.setSpacing(12)
         self.scroll.setWidget(body); shell.addWidget(self.scroll)
+        self.actions=QHBoxLayout(); shell.addLayout(self.actions)
         self.result = 0; self.previous = None; self.closed = False
 
     def fit_below_navigation(self):
@@ -161,7 +197,8 @@ class InlinePanel(QFrame):
         # Keep the title/Close outside the scroll area. Tall content gets a
         # bounded viewport instead of extending behind the raised navigation.
         self.panel.setMaximumHeight(available)
-        self.scroll.setFixedHeight(max(40,min(self.content.sizeHint().height(),available-116)))
+        footer=self.actions.sizeHint().height() if self.actions.count() else 0
+        self.scroll.setFixedHeight(max(40,min(self.content.sizeHint().height(),available-116-footer)))
 
     def resizeEvent(self,event):
         super().resizeEvent(event); self.fit_below_navigation()
@@ -1206,7 +1243,7 @@ class Flapper(QWidget):
         addresses={str(a['id']):dict(self.beacon_addresses.get(str(a['id']),{})) for a in self.layout_data['beacons']}
         layout=validate_layout(self.layout_data); points=calibration_positions(layout); captures={}
         self.link.command(command,'mode:'+command); self.calibrating=True
-        d,box=self.dialog('Calibrate Reverse BLE' if reverse else 'Calibrate pool'); cancel=threading.Event()
+        d,box=self.dialog('Calibrate Reverse BLE' if reverse else 'Calibrate pool')
         choice=InlineChoice(self)
         for i,p in enumerate(points): choice.addItem(f"Point {i+1} · X {p['x']:.2f} · Y {p['y']:.2f} m",i)
         box.addWidget(choice)
@@ -1225,18 +1262,23 @@ class Flapper(QWidget):
                           + (' · Need more: '+', '.join(map(str,errors)) if errors else ''))
             save_button.setEnabled(bool(fits)); save_button.setText(f'Save {len(fits)} beacons' if fits else 'Save calibration')
             return fits
+        session=CalibrationCapture(self,d,capture,status,[choice,save_button])
         def take():
             index=choice.currentData(); endpoint=self.link.endpoint
-            capture.setEnabled(False); choice.setEnabled(False); save_button.setEnabled(False)
-            status.setText('Hold fish still…')
-            def run():
+            def run(cancel,progress):
                 if cancel.is_set(): raise ValueError('Capture cancelled')
-                if not exchange(*endpoint,command,timeout=2).startswith('ok'): raise ValueError('Fish did not confirm calibration mode')
+                while True:
+                    try:
+                        reply=exchange(*endpoint,command,timeout=2)
+                        if not reply.startswith('ok'): raise ValueError('Fish did not confirm calibration mode')
+                        break
+                    except OSError:
+                        progress('Waiting for fish · Retrying connection…')
+                        if cancel.wait(.5): raise ValueError('Capture cancelled')
                 read=(lambda:reverse_readings(addresses,fish_mac)[0]) if reverse else None
-                return capture_calibrations(*endpoint,[a['id'] for a in layout['beacons']],cancel,read=read)
+                return capture_until_ready(*endpoint,[a['id'] for a in layout['beacons']],cancel,read=read,progress=progress,capture=capture_calibrations)
             def done(result,error):
                 if d.closed: return
-                capture.setEnabled(True); choice.setEnabled(True)
                 if error: status.setText(error)
                 else:
                     readings,errors=result
@@ -1247,7 +1289,7 @@ class Flapper(QWidget):
                                    + (' · Retry: '+', '.join(map(str,errors)) if errors else ''))
                     if readings and not errors and index<4: choice.setCurrentIndex(index+1)
                 refresh()
-            self.task(run,done)
+            session.start(run,done)
         def save():
             fits=refresh()
             if not fits: return
@@ -1256,8 +1298,8 @@ class Flapper(QWidget):
                     fit=fits[anchor['id']]; prefix='reverse_' if reverse else ''
                     anchor.update({prefix+'rssi1m':fit['rssi1m'],prefix+'exponent':fit['exponent']})
             self.save_layout(); self.message(f'Calibrated {len(fits)} beacons'); d.accept()
-        capture.clicked.connect(take); save_button.clicked.connect(save); box.addLayout(row(capture,save_button))
-        def closed(_): cancel.set(); self.calibrating=False
+        capture.clicked.connect(take); save_button.clicked.connect(save); d.actions.addWidget(capture); d.actions.addWidget(save_button)
+        def closed(_): self.calibrating=False
         d.finished.connect(closed); d.open()
 
     def calibration_dialog(self,identity):
@@ -1268,24 +1310,25 @@ class Flapper(QWidget):
         distance = number(.3,.15,100,2); box.addLayout(row(label('Distance · m'),distance))
         values = label('0 samples'); box.addWidget(values); status = label('','notice'); box.addWidget(status)
         points = []; capture = button('Capture',role='primary'); fit = button('Save calibration'); fit.setEnabled(False)
+        status.setWordWrap(True)
+        session=CalibrationCapture(self,d,capture,status,[distance,fit])
         def take():
-            capture.setEnabled(False); fit.setEnabled(False); status.setText('Hold fish still…'); measured = distance.value()
+            measured = distance.value()
             endpoint = self.link.endpoint
             def done(result,error):
                 if d.closed: return
-                capture.setEnabled(True)
                 if error: status.setText(error)
                 else:
                     points.append(dict(result,distance=measured)); values.setText(f'{len(points)} samples'); status.setText(f"{result['rssi']:.1f} dBm")
                 fit.setEnabled(len(points)>=2)
-            self.task(lambda:capture_calibration(*endpoint,identity),done)
+            session.start(lambda cancel,progress:capture_until_ready(*endpoint,[identity],cancel,progress=progress)[0][identity],done)
         def save():
             try:
                 result = fit_calibration(points)
                 anchor = next(a for a in self.layout_data['beacons'] if a['id']==identity)
                 anchor.update(rssi1m=result['rssi1m'],exponent=result['exponent']); self.save_layout(); d.accept()
             except ValueError as exc: status.setText(str(exc)); status.setWordWrap(True)
-        capture.clicked.connect(take); fit.clicked.connect(save); box.addLayout(row(capture,fit))
+        capture.clicked.connect(take); fit.clicked.connect(save); d.actions.addWidget(capture); d.actions.addWidget(fit)
         d.finished.connect(lambda _:setattr(self,'calibrating',False)); d.open()
 
     def find_fish(self):

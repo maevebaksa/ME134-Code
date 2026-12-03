@@ -194,13 +194,14 @@ def fit_pool_calibration(layout, captures):
     return fitted, errors
 
 
-def capture_calibrations(ip, port, identities, cancel=None, read=None):
+def capture_calibrations(ip, port, identities, cancel=None, read=None, progress=None):
     values = {identity: [] for identity in identities}
     observed_at = {identity: -math.inf for identity in values}
     def pause(seconds):
         if cancel is None: time.sleep(seconds)
         elif cancel.wait(seconds): raise ValueError('Capture cancelled')
     # Allow firmware median/EMA to settle after the fish was moved.
+    if progress: progress({i: 0 for i in values})
     pause(2)
     for _ in range(24):
         try:
@@ -210,8 +211,9 @@ def capture_calibrations(ip, port, identities, cancel=None, read=None):
                 reading = readings.get(identity)
                 if reading and reading[1] < 500 and now-reading[1]/1000 > observed_at[identity]+.05:
                     values[identity].append(reading[0]); observed_at[identity] = now-reading[1]/1000
-        except socket.timeout:
+        except OSError:
             pass
+        if progress: progress({i: len(samples) for i, samples in values.items()})
         pause(.25)
     result, errors = {}, {}
     for identity, samples in values.items():
@@ -222,6 +224,25 @@ def capture_calibrations(ip, port, identities, cancel=None, read=None):
         else:
             result[identity] = {'rssi':statistics.median(samples), 'spread':statistics.pstdev(samples), 'count':len(samples)}
     return result, errors
+
+
+def capture_until_ready(ip, port, identities, cancel, read=None, progress=None, capture=None):
+    """Retain accepted readings and retry only unfinished beacons until cancelled."""
+    capture = capture or capture_calibrations
+    identities = list(dict.fromkeys(identities)); accepted = {}; attempt = 0; errors = {}
+    while len(accepted) < len(identities):
+        if cancel.is_set(): raise ValueError('Capture cancelled')
+        attempt += 1
+        pending = [i for i in identities if i not in accepted]
+        def report(counts):
+            if progress:
+                details = ' · '.join(f'{i}: {counts.get(i, 0)}/8' +
+                    (' unstable' if errors.get(i, '').startswith('Signal') else '') for i in pending)
+                progress(f'Attempt {attempt} · {len(accepted)}/{len(identities)} ready\nSamples {details}')
+        result, errors = capture(ip, port, pending, cancel, read=read, progress=report)
+        if cancel.is_set(): raise ValueError('Capture cancelled')
+        accepted.update(result)
+    return accepted, {}
 
 
 def capture_calibration(ip, port, identity):
