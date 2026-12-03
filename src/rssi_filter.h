@@ -2,10 +2,10 @@
 #include <stdint.h>
 #include <math.h>
 
-// Five-packet median rejects impulses; time-based EMA behaves consistently
+// Three-packet median rejects impulses; time-based EMA behaves consistently
 // when Wi-Fi coexistence changes the BLE packet rate. Reset after signal loss.
 struct RssiFilter {
-  float samples[5] = {}, value = 0;
+  float samples[3] = {}, value = 0;
   uint32_t at = 0;
   unsigned count = 0, next = 0;
   float update(float raw, uint32_t now) {
@@ -14,9 +14,9 @@ struct RssiFilter {
       value = raw;
     }
     samples[next] = raw;
-    next = (next + 1) % 5;
-    if (count < 5) ++count;
-    float sorted[5];
+    next = (next + 1) % 3;
+    if (count < 3) ++count;
+    float sorted[3];
     for (unsigned i = 0; i < count; ++i) {
       sorted[i] = samples[i];
       for (unsigned j = i; j && sorted[j] < sorted[j-1]; --j) {
@@ -24,7 +24,7 @@ struct RssiFilter {
       }
     }
     float median = count % 2 ? sorted[count/2] : (sorted[count/2-1]+sorted[count/2])*.5f;
-    float alpha = 1.f - expf(-float(now-at)/600.f);
+    float alpha = 1.f - expf(-float(now-at)/250.f);
     value += alpha * (median - value);
     at = now;
     return value;

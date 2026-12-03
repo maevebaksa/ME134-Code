@@ -25,6 +25,21 @@ class FakePad:
 
 
 class NativeUITests(unittest.TestCase):
+    def test_position_or_rejection_reason_appears_on_both_pages(self):
+        w=self.w
+        w.on_robot('status','state=ble control=ble beacons=1:-60:0','')
+        w.tick()
+        self.assertIn('Need 3 fresh beacons',w.position_label.text())
+        self.assertEqual(w.drive_position_label.text(),w.position_label.text())
+        self.assertTrue(w.drive_position_label.isVisible())
+        w.position={'valid':True,'x':.75,'y':.25}; w.tick()
+        self.assertIn('X 0.75 · Y 0.25',w.drive_position_label.text())
+        w.position={'valid':False,'reason':'Beacon positions are collinear'}; w.tick()
+        self.assertEqual(w.drive_position_label.text(),'Beacon positions are collinear')
+        w.mode='manual'; w.show_mode(); w.tick()
+        self.assertFalse(w.drive_position_label.isVisible())
+        self.assertIn('Scan off',w.position_label.text())
+
     def test_auto_modes_apply_selected_power_instead_of_last_stick_value(self):
         w=self.w; w.strength.setValue(60); w.frequency.setValue(30)
         for mode in ('tag','yellow','ble'):

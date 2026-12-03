@@ -40,7 +40,9 @@ class PoolTests(unittest.TestCase):
             return {a["id"]: (-59-20*math.log10(math.hypot(x-a["x"], .4-a["y"])), 0)
                     for a in DEFAULT_LAYOUT["beacons"]}
         tracker = PositionTracker()
-        self.assertFalse(tracker.update(DEFAULT_LAYOUT, readings(), 0)["valid"])
+        warming = tracker.update(DEFAULT_LAYOUT, readings(), 0)
+        self.assertFalse(warming['valid'])
+        self.assertIn('Collecting samples', warming['reason'])
         tracker.update(DEFAULT_LAYOUT, readings(), 1)
         stable = tracker.update(DEFAULT_LAYOUT, readings(), 2)
         self.assertTrue(stable["valid"])
@@ -48,7 +50,9 @@ class PoolTests(unittest.TestCase):
         impulse = tracker.update(DEFAULT_LAYOUT, bad, 3)
         self.assertTrue(impulse["valid"])
         self.assertAlmostEqual(impulse["x"], stable["x"])
-        self.assertFalse(tracker.update(DEFAULT_LAYOUT, {}, 4)["valid"])
+        missing = tracker.update(DEFAULT_LAYOUT, {}, 4)
+        self.assertFalse(missing['valid'])
+        self.assertIn('0 available', missing['reason'])
         self.assertFalse(tracker.update(DEFAULT_LAYOUT, readings(), 10)["valid"])
 
     def test_repeated_packet_does_not_warm_up(self):

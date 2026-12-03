@@ -491,6 +491,7 @@ class Flapper(QWidget):
         self.drive_map = PoolMap(self); self.visual.addWidget(self.drive_map)
         box.addWidget(self.visual, 1); content.addWidget(visual, 3)
         self.vision_info=label('','muted'); self.vision_info.setWordWrap(True); box.addWidget(self.vision_info)
+        self.drive_position_label=label('','muted'); self.drive_position_label.setWordWrap(True); box.addWidget(self.drive_position_label)
         layout.addLayout(content, 1); self.pages.addWidget(page)
         self.show_mode()
 
@@ -515,7 +516,7 @@ class Flapper(QWidget):
         body.addWidget(signals, 1)
         map_card, box = card(); box.addLayout(row(label('Pool', 'heading'), button('Edit', self.pool_dialog)))
         self.pool_map = PoolMap(self); box.addWidget(self.pool_map, 1)
-        self.position_label = label('RSSI position —', 'muted'); box.addWidget(self.position_label)
+        self.position_label = label('RSSI position —', 'muted'); self.position_label.setWordWrap(True); box.addWidget(self.position_label)
         self.count = number(len(self.layout_data['beacons']), 1, 16); self.count.valueChanged.connect(self.change_count)
         box.addLayout(row(label('Beacons'), self.count))
         self.power_button = button('Power +9 dBm',self.boost_beacons)
@@ -561,6 +562,7 @@ class Flapper(QWidget):
         for b in self.power_modes.values(): b.setVisible(manual)
         camera=self.mode in ('tag','yellow')
         self.camera_settings_button.setVisible(camera); self.detection_button.setVisible(camera); self.vision_info.setVisible(camera)
+        self.drive_position_label.setVisible(self.mode == 'ble')
 
     def set_page(self, page, initial=False):
         if not initial:
@@ -679,8 +681,12 @@ class Flapper(QWidget):
             self.link.movement(command); self.last_move = now
         self.render_beacons(); self.pool_map.update(); self.drive_map.update()
         if self.position and self.position.get('valid') and online and self.mode == 'ble':
-            self.position_label.setText(f"RSSI estimate · {self.position['x']:.2f}, {self.position['y']:.2f} m")
-        else: self.position_label.setText('RSSI position —')
+            position_text=f"RSSI estimate · X {self.position['x']:.2f} · Y {self.position['y']:.2f} m"
+        elif not online: position_text='Position unavailable · Fish offline'
+        elif self.mode != 'ble': position_text='Position unavailable · Scan off'
+        else: position_text=(self.position or {}).get('reason','Collecting samples')
+        self.position_label.setText(position_text)
+        self.drive_position_label.setText(position_text)
         if self.link.endpoint and self.mode in ('tag','yellow') and self.page == 0 and not self.video_busy and now>=self.camera_retry_at:
             self.video_busy = True; self.last_frame = now; ip = self.link.endpoint[0]; mode = self.mode; generation=self.camera_generation
             def capture():

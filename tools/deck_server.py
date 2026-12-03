@@ -121,12 +121,16 @@ class PositionTracker:
             quality[identity] = min(1, len(values)/5)/(1+(spread/3)**2)
             filtered[identity] = (statistics.median(values[-3:]), age)
         result = estimate_position(layout, filtered, quality)
+        if len(filtered) < 3:
+            fresh = sum(a['id'] in readings and readings[a['id']][1] < 1500 for a in layout['beacons'])
+            result['reason'] = (f'Collecting samples · {len(filtered)} ready' if fresh >= 3
+                                else f'Need 3 fresh beacons · {fresh} available')
         if not result["valid"]:
             self.position = None
             return result
         if self.position is not None and 0 < now-self.at < 3:
             # Short smoothing, not a claimed physical speed/accuracy bound.
-            alpha = 1-math.exp(-(now-self.at)/.8)
+            alpha = 1-math.exp(-(now-self.at)/.3)
             result["x"] = self.position[0]+alpha*(result["x"]-self.position[0])
             result["y"] = self.position[1]+alpha*(result["y"]-self.position[1])
         self.position = result["x"], result["y"]
